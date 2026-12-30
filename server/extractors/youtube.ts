@@ -5,7 +5,7 @@ import type { PlatformStatusResult } from './bilibili';
 /**
  * 通过括号计数从 HTML 中安全提取 JS 对象字面量（避免贪婪正则被脚本内分号截断）
  */
-function extractJsonObject(html: string, markerRegex: RegExp): any | null {
+export function extractJsonObject(html: string, markerRegex: RegExp): any | null {
   const match = markerRegex.exec(html);
   if (!match) return null;
   const startIdx = html.indexOf('{', match.index + match[0].length - 1);

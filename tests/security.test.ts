@@ -5,12 +5,14 @@ import zlib from 'node:zlib';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startLocalServer, type RunningServer } from '../server/index';
-import { COOKIE_MASK } from '../server/store';
+import { COOKIE_MASK, sanitizeCookieHeader, sanitizeProxyUrl } from '../server/store';
 import {
   buildPlatformHeaders,
   buildStreamProxyPath,
   isPrivateOrReservedIp,
   isSafeRemoteHttpUrl,
+  isValidRoomId,
+  safeImageFetch,
 } from '../server/proxy';
 import { runDouyuSignJsIsolated } from '../server/extractors/douyu';
 import { decodeBilibiliPackets } from '../server/danmaku/bilibiliDanmaku';
@@ -282,5 +284,123 @@ describe('Security Hardening Suite', () => {
 
     const packets = decodeBilibiliPackets(Buffer.concat([header, compressed]));
     expect(packets).toEqual([]);
+  });
+
+  it('代理规则防注入、Cookie CRLF 清洗、导入防代理劫持及房间参数/图片反代边界校验', async () => {
+    // 1. 代理地址严格白名单：放行标准单主机代理，拒绝 PAC 分号多指令注入、凭据、路径与超界端口
+    expect(sanitizeProxyUrl('http://127.0.0.1:7890/')).toBe('http://127.0.0.1:7890');
+    expect(sanitizeProxyUrl('socks5://127.0.0.1:1080')).toBe('socks5://127.0.0.1:1080');
+    expect(sanitizeProxyUrl('http://127.0.0.1:7890;DIRECT')).toBe('');
+    expect(sanitizeProxyUrl('http://user:pass@127.0.0.1:7890')).toBe('');
+    expect(sanitizeProxyUrl('http://127.0.0.1:7890/pac.js?x=1')).toBe('');
+    expect(sanitizeProxyUrl('http://127.0.0.1:99999')).toBe('');
+    expect(sanitizeProxyUrl('file:///etc/passwd')).toBe('');
+
+    // 2. Cookie 控制字符清洗：彻底剥离 \r\n 头注入
+    expect(sanitizeCookieHeader('SESSDATA=abc;\r\nX-Injected: evil')).toBe('SESSDATA=abc;X-Injected: evil');
+
+    // 3. roomId 路径穿越拦截
+    expect(isValidRoomId('31368697')).toBe(true);
+    expect(isValidRoomId('@LofiGirl')).toBe(true);
+    expect(isValidRoomId('../../etc/passwd')).toBe(false);
+    expect(isValidRoomId('123\r\n456')).toBe(false);
+
+    // 4. safeImageFetch 对回环/私网地址直接阻断
+    await expect(
+      safeImageFetch('http://127.0.0.1:18080/internal.png', { maxBytes: 1024 })
+    ).rejects.toThrow(/Blocked/);
+
+    const srv = await bootTestServer();
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Laotou-Token': srv.authToken,
+    };
+
+    // 5. PUT /api/config/settings 拦截非法 proxyUrl，且对数值越界自动钳制
+    const badProxyResp = await fetch(`${srv.url}/api/config/settings`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        proxyMode: 'custom',
+        proxyUrl: 'http://evil.example.com:8080;DIRECT',
+      }),
+    });
+    expect(badProxyResp.status).toBe(400);
+
+    const clampResp = await fetch(`${srv.url}/api/config/settings`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        proxyMode: 'custom',
+        proxyUrl: 'http://127.0.0.1:7890',
+        pollIntervalSec: 1,
+        danmakuFontSize: 999,
+        danmakuOpacity: -5,
+        cookies: { bilibili: 'SESSDATA=ok\r\nEvil:1', douyu: '', huya: '' },
+      }),
+    });
+    expect(clampResp.status).toBe(200);
+    const clampedSettings = srv.store.getSettings();
+    expect(clampedSettings.pollIntervalSec).toBe(20);
+    expect(clampedSettings.danmakuFontSize).toBe(28);
+    expect(clampedSettings.danmakuOpacity).toBe(0.2);
+    expect(clampedSettings.cookies.bilibili).toBe('SESSDATA=okEvil:1');
+
+    // 6. POST /api/config/import (merge 模式) 保留本机代理设置不被外部 JSON 篡改，并剔除非法协议/内网主播条目
+    const importResp = await fetch(`${srv.url}/api/config/import`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        mode: 'merge',
+        config: {
+          settings: {
+            proxyMode: 'custom',
+            proxyUrl: 'http://hijack.example.com:9090',
+          },
+          streamers: [
+            {
+              id: 'good-1',
+              platform: 'bilibili',
+              roomId: '6',
+              url: 'https://live.bilibili.com/6',
+              name: '合法主播',
+              groupId: 'default',
+              isLive: false,
+              createdAt: 1,
+            },
+            {
+              id: 'bad-ssrf',
+              platform: 'bilibili',
+              roomId: '7',
+              url: 'http://127.0.0.1:8080/admin',
+              name: '内网注入',
+              groupId: 'default',
+              isLive: false,
+              createdAt: 2,
+            },
+          ],
+        },
+      }),
+    });
+    expect(importResp.status).toBe(200);
+    expect(srv.store.getSettings().proxyUrl).toBe('http://127.0.0.1:7890');
+    expect(srv.store.getStreamers().map((s) => s.id)).toEqual(['good-1']);
+
+    // 7. 路由层对非法 roomId 与内网图片反代直接拦截
+    const badStream = await fetch(`${srv.url}/api/stream/bilibili/${encodeURIComponent('../../evil')}`, {
+      headers: { 'X-Laotou-Token': srv.authToken },
+    });
+    expect(badStream.status).toBe(400);
+
+    const badRank = await fetch(`${srv.url}/api/interact/rank/bilibili/${encodeURIComponent('../evil')}`, {
+      headers: { 'X-Laotou-Token': srv.authToken },
+    });
+    expect(badRank.status).toBe(400);
+
+    const badImg = await fetch(
+      `${srv.url}/api/proxy/image?url=${encodeURIComponent('http://127.0.0.1:9000/x.png')}`,
+      { headers: { 'X-Laotou-Token': srv.authToken } }
+    );
+    expect(badImg.status).toBe(400);
   });
 });

@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { DanmakuMessage, Platform, RankUserItem, RoomRankInfo, ServerWsEvent } from '../../shared/types';
 import type { ConfigStore } from '../store';
+import { isValidRoomId } from '../proxy';
 import { connectBilibiliDanmaku, type DanmakuClientHandle, type RawDanmakuEvent } from './bilibiliDanmaku';
 import { connectDouyuDanmaku, type DouyuRankEvent } from './douyuDanmaku';
 import { connectHuyaDanmaku } from './huyaDanmaku';
@@ -99,8 +100,24 @@ export class RealtimeHub {
   private wss: WebSocketServer;
   private store: ConfigStore;
   private rooms = new Map<string, RoomSubscription>();
+  private roomDeduplicators = new Map<string, DanmakuDeduplicator>();
   private clientRooms = new Map<WebSocket, Set<string>>();
   private douyuRanks = new Map<string, DouyuRankBucket>();
+  private aliveClients = new WeakMap<WebSocket, boolean>();
+  private heartbeatTimer: NodeJS.Timeout;
+
+  private getRoomDeduplicator(roomKey: string): DanmakuDeduplicator {
+    let dedup = this.roomDeduplicators.get(roomKey);
+    if (!dedup) {
+      if (this.roomDeduplicators.size >= 64) {
+        const oldest = this.roomDeduplicators.keys().next().value;
+        if (oldest) this.roomDeduplicators.delete(oldest);
+      }
+      dedup = new DanmakuDeduplicator();
+      this.roomDeduplicators.set(roomKey, dedup);
+    }
+    return dedup;
+  }
 
   constructor(store: ConfigStore) {
     this.store = store;
@@ -109,6 +126,28 @@ export class RealtimeHub {
       maxPayload: 64 * 1024,
     });
     this.wss.on('connection', (ws) => this.handleConnection(ws));
+
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of this.wss.clients) {
+        if (this.aliveClients.get(client) === false) {
+          try {
+            client.terminate();
+          } catch {
+            // 忽略断开异常
+          }
+          continue;
+        }
+        this.aliveClients.set(client, false);
+        if (client.readyState === WebSocket.OPEN) {
+          try {
+            client.ping();
+          } catch {
+            // 忽略 ping 异常
+          }
+        }
+      }
+    }, 30_000);
+    this.heartbeatTimer.unref?.();
   }
 
   handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -119,6 +158,10 @@ export class RealtimeHub {
 
   private handleConnection(ws: WebSocket): void {
     this.clientRooms.set(ws, new Set());
+    this.aliveClients.set(ws, true);
+    ws.on('pong', () => {
+      this.aliveClients.set(ws, true);
+    });
 
     ws.on('message', (raw) => {
       try {
@@ -126,14 +169,13 @@ export class RealtimeHub {
         if (
           msg.type === 'subscribe_danmaku' &&
           VALID_PLATFORMS.has(msg.platform) &&
-          typeof msg.roomId === 'string' &&
-          /^[A-Za-z0-9@_./-]{1,64}$/.test(msg.roomId)
+          isValidRoomId(msg.roomId)
         ) {
           const realId =
-            msg.realRoomId && /^[A-Za-z0-9@_./-]{1,64}$/.test(String(msg.realRoomId))
-              ? String(msg.realRoomId)
+            msg.realRoomId && isValidRoomId(String(msg.realRoomId))
+              ? String(msg.realRoomId).trim()
               : undefined;
-          this.subscribe(ws, msg.platform, msg.roomId, realId, msg.extra);
+          this.subscribe(ws, msg.platform, msg.roomId.trim(), realId, msg.extra);
         } else if (msg.type === 'unsubscribe_danmaku' && typeof msg.roomKey === 'string') {
           this.unsubscribe(ws, msg.roomKey);
         }
@@ -279,8 +321,18 @@ export class RealtimeHub {
       return;
     }
 
-    const dedup = new DanmakuDeduplicator();
+    const dedup = this.getRoomDeduplicator(roomKey);
+    const currentSub: RoomSubscription = {
+      key: roomKey,
+      platform,
+      roomId: effectiveId,
+      handle: { close: () => {} },
+      clients: new Set([ws]),
+    };
+    this.rooms.set(roomKey, currentSub);
+
     const onDanmaku = (raw: RawDanmakuEvent) => {
+      if (this.rooms.get(roomKey) !== currentSub) return;
       const settings = this.store.getSettings();
       if (shouldFilterDanmaku(raw.text, raw.author, settings.danmakuPureMode)) return;
       if (dedup.isDuplicate(raw)) return;
@@ -297,6 +349,7 @@ export class RealtimeHub {
     };
 
     const onStatus = (status: 'connected' | 'unavailable' | 'closed', reason?: string) => {
+      if (this.rooms.get(roomKey) !== currentSub) return;
       this.sendToRoom(roomKey, { type: 'danmaku_status', roomKey, status, reason });
     };
 
@@ -311,14 +364,7 @@ export class RealtimeHub {
     } else {
       handle = connectHuyaDanmaku(effectiveId, extra, onDanmaku, onStatus);
     }
-
-    this.rooms.set(roomKey, {
-      key: roomKey,
-      platform,
-      roomId: effectiveId,
-      handle,
-      clients: new Set([ws]),
-    });
+    currentSub.handle = handle;
   }
 
   private unsubscribe(ws: WebSocket, roomKey: string): void {
@@ -333,10 +379,19 @@ export class RealtimeHub {
   }
 
   close(): void {
+    clearInterval(this.heartbeatTimer);
     for (const sub of this.rooms.values()) {
       sub.handle.close();
     }
     this.rooms.clear();
+    this.roomDeduplicators.clear();
+    for (const client of this.wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // 忽略关闭异常
+      }
+    }
     this.wss.close();
   }
 }

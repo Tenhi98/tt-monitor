@@ -1,17 +1,19 @@
 import { Router } from 'express';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Platform } from '../../shared/types';
+import * as proxyModule from '../proxy';
 import {
-  assertSafeRemoteUrl,
   buildPlatformHeaders,
   getEffectiveProxyUrl,
   isSafeRemoteHttpUrl,
-  proxyFetch,
   rewriteM3u8Playlist,
+  safeImageFetch,
   verifyStreamProxySignature,
+  type ResolvedSafeTarget,
 } from '../proxy';
 import type { ConfigStore } from '../store';
 
@@ -32,6 +34,8 @@ const SAFE_IMAGE_MIMES = new Set([
 
 const MAX_M3U8_BYTES = 2 * 1024 * 1024;  // 2MB m3u8 上限
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8MB 图片上限
+const MAX_CONCURRENT_WS_STREAMS = 24;
+const WS_HEARTBEAT_INTERVAL_MS = 30_000;
 
 // 轻量图片内存缓存（最多 120 张，10 分钟过期）
 const imageCache = new Map<string, { buf: Buffer; contentType: string; expiresAt: number }>();
@@ -81,24 +85,42 @@ function openStreamUpstream(params: {
   onError: (timedOutBeforeHeaders: boolean) => void;
 }): void {
   const follow = async (targetUrl: string, redirectsLeft: number) => {
+    let resolved: ResolvedSafeTarget | null = null;
     try {
-      await assertSafeRemoteUrl(targetUrl);
+      resolved = await proxyModule.resolveSafeRemoteTarget(targetUrl);
     } catch {
-      params.onBlocked();
-      return;
+      try {
+        await proxyModule.assertSafeRemoteUrl(targetUrl);
+      } catch {
+        params.onBlocked();
+        return;
+      }
     }
     if (params.isAborted()) return;
 
-    const parsed = new URL(targetUrl);
-    const lib = parsed.protocol === 'https:' ? https : http;
+    const parsed = resolved ? resolved.url : new URL(targetUrl);
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
     let connectTimedOut = false;
+
+    const reqOptions: https.RequestOptions = {
+      method: 'GET',
+      headers: params.headers,
+      ...(resolved
+        ? {
+            lookup: (_hostname, _opts, cb) => {
+              cb(null, resolved.address, resolved.family);
+            },
+            ...(isHttps && !net.isIP(parsed.hostname.replace(/^\[|\]$/g, ''))
+              ? { servername: parsed.hostname }
+              : {}),
+          }
+        : {}),
+    };
 
     const upstreamReq = lib.request(
       parsed,
-      {
-        method: 'GET',
-        headers: params.headers,
-      },
+      reqOptions,
       (upstreamRes) => {
         params.clearConnectTimer();
         const status = upstreamRes.statusCode || 502;
@@ -161,8 +183,40 @@ export function createStreamWsProxy(): StreamWsProxyHandle {
     noServer: true,
     maxPayload: 16 * 1024,
   });
+  const aliveMap = new WeakMap<WebSocket, boolean>();
+
+  const heartbeatTimer = setInterval(() => {
+    for (const client of wss.clients) {
+      if (aliveMap.get(client) === false) {
+        try {
+          client.terminate();
+        } catch {
+          // 忽略断开异常
+        }
+        continue;
+      }
+      aliveMap.set(client, false);
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.ping();
+        } catch {
+          // 忽略 ping 异常
+        }
+      }
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref?.();
 
   wss.on('connection', (ws, req) => {
+    if (wss.clients.size > MAX_CONCURRENT_WS_STREAMS) {
+      ws.close(1013, 'Too many concurrent streams');
+      return;
+    }
+    aliveMap.set(ws, true);
+    ws.on('pong', () => {
+      aliveMap.set(ws, true);
+    });
+
     let parsedParams: ValidatedStreamParams | null = null;
     try {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -289,6 +343,7 @@ export function createStreamWsProxy(): StreamWsProxyHandle {
       });
     },
     close: () => {
+      clearInterval(heartbeatTimer);
       for (const client of wss.clients) {
         try {
           client.terminate();
@@ -454,25 +509,23 @@ export function createProxyRouter(store: ConfigStore): Router {
       res.send(buf);
     };
 
+    const now = Date.now();
     const cached = imageCache.get(rawUrl);
-    if (cached && cached.expiresAt > Date.now()) {
-      sendSafeImage(cached.buf, cached.contentType);
-      return;
+    if (cached) {
+      if (cached.expiresAt > now) {
+        sendSafeImage(cached.buf, cached.contentType);
+        return;
+      }
+      imageCache.delete(rawUrl);
     }
 
-    try {
-      await assertSafeRemoteUrl(rawUrl);
-    } catch {
-      res.status(403).send('Blocked unsafe image host');
-      return;
-    }
-
-    const isYouTube = /(^|\.)((ytimg|ggpht|googleusercontent)\.com)$/i.test(new URL(rawUrl).hostname);
-    const platform: Platform = /hdslb\.com$/i.test(new URL(rawUrl).hostname)
+    const hostname = new URL(rawUrl).hostname;
+    const isYouTube = /(^|\.)((ytimg|ggpht|googleusercontent)\.com)$/i.test(hostname);
+    const platform: Platform = /hdslb\.com$/i.test(hostname)
       ? 'bilibili'
-      : /douyucdn/i.test(new URL(rawUrl).hostname)
+      : /douyucdn/i.test(hostname)
         ? 'douyu'
-        : /huyaimg|msstatic/i.test(new URL(rawUrl).hostname)
+        : /huyaimg|msstatic/i.test(hostname)
           ? 'huya'
           : 'youtube';
 
@@ -480,42 +533,48 @@ export function createProxyRouter(store: ConfigStore): Router {
       const headers = buildPlatformHeaders(platform, undefined, undefined, undefined, { includeCookie: false });
       const settings = store.getSettings();
       const useProxy = isYouTube && Boolean(getEffectiveProxyUrl(settings));
-      const resp = await proxyFetch(rawUrl, {
+      const resp = await safeImageFetch(rawUrl, {
         headers,
         settings,
         useProxy,
         timeoutMs: 8000,
+        maxBytes: MAX_IMAGE_BYTES,
       });
       if (!resp.ok) {
         res.status(resp.status).send('Image fetch failed');
         return;
       }
 
-      const rawContentType = (resp.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-      if (!SAFE_IMAGE_MIMES.has(rawContentType)) {
+      if (!SAFE_IMAGE_MIMES.has(resp.contentType)) {
         res.status(415).send('Unsupported image content-type');
         return;
       }
 
-      const contentLen = Number(resp.headers['content-length'] || 0);
-      if (contentLen > MAX_IMAGE_BYTES) {
+      if (imageCache.size >= 120) {
+        for (const [k, v] of imageCache.entries()) {
+          if (v.expiresAt <= now) imageCache.delete(k);
+        }
+        if (imageCache.size >= 120) {
+          const firstKey = imageCache.keys().next().value;
+          if (firstKey) imageCache.delete(firstKey);
+        }
+      }
+      imageCache.set(rawUrl, {
+        buf: resp.buffer,
+        contentType: resp.contentType,
+        expiresAt: now + 600_000,
+      });
+      sendSafeImage(resp.buffer, resp.contentType);
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.startsWith('Blocked ')) {
+        res.status(403).send('Blocked unsafe image host');
+        return;
+      }
+      if (msg === 'Image too large') {
         res.status(413).send('Image too large');
         return;
       }
-
-      const buf = await resp.arrayBuffer();
-      if (buf.length > MAX_IMAGE_BYTES) {
-        res.status(413).send('Image too large');
-        return;
-      }
-
-      if (imageCache.size > 120) {
-        const firstKey = imageCache.keys().next().value;
-        if (firstKey) imageCache.delete(firstKey);
-      }
-      imageCache.set(rawUrl, { buf, contentType: rawContentType, expiresAt: Date.now() + 600_000 });
-      sendSafeImage(buf, rawContentType);
-    } catch {
       res.status(502).send('Image proxy error');
     }
   });

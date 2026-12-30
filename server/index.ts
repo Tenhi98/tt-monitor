@@ -281,7 +281,10 @@ export async function startLocalServer(options: StartServerOptions = {}): Promis
       poller.stop();
       streamWsProxy.close();
       hub.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
     },
   };
 }

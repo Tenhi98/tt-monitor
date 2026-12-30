@@ -5,6 +5,7 @@ import { fetchHuyaStatus, fetchHuyaStream } from './huya';
 import { fetchYouTubeStatus, fetchYouTubeStream } from './youtube';
 
 export { parseLiveUrl } from './urlParser';
+export { searchPlatformStreamers } from './search';
 export type { PlatformStatusResult };
 
 export async function fetchPlatformStatus(

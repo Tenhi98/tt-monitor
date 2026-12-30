@@ -325,7 +325,7 @@ export function connectHuyaDanmaku(
 
     ws.on('open', () => {
       if (closedByUser) {
-        ws?.close();
+        ws?.terminate();
         return;
       }
       ws?.send(buildHuyaRegisterPacket(uid));
@@ -338,6 +338,7 @@ export function connectHuyaDanmaku(
     });
 
     ws.on('message', (data: WebSocket.RawData) => {
+      if (closedByUser) return;
       try {
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
         const r = new TarsReader(buf);
@@ -386,10 +387,13 @@ export function connectHuyaDanmaku(
     close: () => {
       closedByUser = true;
       if (heartbeat) clearInterval(heartbeat);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.close();
-      } else if (ws) {
+      if (ws) {
+        ws.removeAllListeners('message');
+        ws.removeAllListeners('open');
+        ws.removeAllListeners('close');
+        ws.on('error', () => {});
         ws.terminate();
+        ws = null;
       }
     },
   };

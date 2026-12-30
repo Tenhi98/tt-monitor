@@ -35,6 +35,7 @@ export const Sidebar: React.FC = () => {
   const groups = useAppStore((s) => s.groups);
   const streamers = useAppStore((s) => s.streamers);
   const watchedIds = useAppStore((s) => s.watchedIds);
+  const audioMode = useAppStore((s) => s.audioMode);
   const webFullscreenId = useAppStore((s) => s.webFullscreenId);
   const osFullscreen = useAppStore((s) => s.osFullscreen);
   const setWebFullscreenId = useAppStore((s) => s.setWebFullscreenId);
@@ -479,7 +480,9 @@ export const Sidebar: React.FC = () => {
         <div className="border-t border-white/[0.06] px-3 py-2 text-[10px] text-zinc-500">
           {webFullscreenId
             ? '全屏中：单击直接切换主播 · 按 B 隐藏/显示侧栏 · Esc 退出'
-            : '单击开/关同屏 · 拖拽到窗口替换 · 快捷键 1-9 独奏'}
+            : audioMode === 'mix'
+              ? '单击开/关同屏 · 拖拽到窗口替换 · 快捷键 1-9 独立开关声音'
+              : '单击开/关同屏 · 拖拽到窗口替换 · 快捷键 1-9 独奏'}
         </div>
       </div>
     </aside>

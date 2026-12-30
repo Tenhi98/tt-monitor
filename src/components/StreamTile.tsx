@@ -35,6 +35,7 @@ import {
   shouldRefetchFreshStream,
   type FailureKind,
 } from '../utils/streamRecovery';
+import { isStreamerAudible } from '../utils/audioMode';
 
 interface StreamTileProps {
   streamer: Streamer;
@@ -70,6 +71,8 @@ export const StreamTile: React.FC<StreamTileProps> = ({
   compact = false,
 }) => {
   const soloStreamerId = useAppStore((s) => s.soloStreamerId);
+  const audioMode = useAppStore((s) => s.audioMode);
+  const unmutedStreamerIds = useAppStore((s) => s.unmutedStreamerIds);
   const globalMuted = useAppStore((s) => s.globalMuted);
   const globalVolume = useAppStore((s) => s.volume);
   const webFullscreenId = useAppStore((s) => s.webFullscreenId);
@@ -140,8 +143,11 @@ export const StreamTile: React.FC<StreamTileProps> = ({
   const setWebFullscreen = (next: boolean) => setWebFullscreenId(next ? streamer.id : null);
   const isFullscreen = osFullscreen && webFullscreen;
 
-  const isSoloActive = soloStreamerId === streamer.id && !globalMuted;
-  const muted = !isSoloActive;
+  const isAudioActive = isStreamerAudible(
+    { audioMode, soloStreamerId, unmutedStreamerIds, globalMuted },
+    streamer.id
+  );
+  const muted = !isAudioActive;
   const danmakuVisible = perTileDanmaku[streamer.id] ?? settings.danmakuEnabled;
   const meta = PLATFORM_META[streamer.platform];
   const displayName = streamer.alias || streamer.name || streamer.roomId;
@@ -332,20 +338,22 @@ export const StreamTile: React.FC<StreamTileProps> = ({
     };
   }, [streamer.platform, streamer.roomId, streamer.isLive, streamer.liveVideoId, effectiveDefaultQuality, reloadKey]);
 
-  // 订阅实时弹幕（静默降级，绝不影响看播）
+  // 订阅实时弹幕（静默降级，绝不影响看播；开启/关闭右侧聊天框时若飘屏已在运行，不重复断连重连）
   const roomKey = `${streamer.platform}:${streamInfo?.realRoomId || streamer.realRoomId || streamer.roomId}`;
+  const danmakuRealRoomId = streamInfo?.realRoomId || streamer.realRoomId;
+  const wantDanmaku = (danmakuVisible || chatOpen) && Boolean(streamInfo?.isLive) && streamer.platform !== 'youtube';
   useEffect(() => {
-    if ((!danmakuVisible && !chatOpen) || !streamInfo?.isLive || streamer.platform === 'youtube') return;
+    if (!wantDanmaku) return;
     const key = realtimeClient.subscribeDanmaku(
       streamer.platform,
       streamer.roomId,
-      streamInfo.realRoomId || streamer.realRoomId,
-      streamInfo.extra
+      danmakuRealRoomId,
+      streamInfo?.extra
     );
     return () => {
       realtimeClient.unsubscribeDanmaku(key);
     };
-  }, [danmakuVisible, chatOpen, streamInfo?.isLive, streamInfo?.realRoomId, streamer.platform, streamer.roomId]);
+  }, [wantDanmaku, streamer.platform, streamer.roomId, danmakuRealRoomId]);
 
   const activeLine = streamInfo?.lines?.[lineIdx];
   const isPlayingLive = Boolean(!error && streamInfo?.isLive && (streamer.platform === 'youtube' ? (streamInfo.videoId || streamer.liveVideoId) : activeLine));
@@ -459,14 +467,18 @@ export const StreamTile: React.FC<StreamTileProps> = ({
 
   const handleToggleSolo = () => {
     toggleSoloAudio(streamer.id);
-    showTransientFeedback(isSoloActive ? '已静音' : '独奏声音');
+    if (audioMode === 'mix') {
+      showTransientFeedback(isAudioActive ? '已静音' : '已开启声音');
+    } else {
+      showTransientFeedback(isAudioActive ? '已静音' : '独奏声音');
+    }
   };
 
   const handleVolumeChange = (nextVol: number) => {
     setTileVolume(nextVol);
-    if (nextVol > 0 && !isSoloActive) {
+    if (nextVol > 0 && !isAudioActive) {
       toggleSoloAudio(streamer.id);
-    } else if (nextVol === 0 && isSoloActive) {
+    } else if (nextVol === 0 && isAudioActive) {
       toggleSoloAudio(streamer.id);
     }
   };
@@ -489,7 +501,7 @@ export const StreamTile: React.FC<StreamTileProps> = ({
   const containerClass = webFullscreen
     ? 'absolute inset-0 z-[50] rounded-none border-0 bg-black'
     : `relative isolate h-full w-full overflow-hidden rounded-lg bg-black border transition-colors duration-200 ${
-        isSoloActive
+        isAudioActive
           ? 'border-sky-400/80 tile-solo-active'
           : 'border-white/[0.08] hover:border-white/20'
       } ${isDragging ? 'opacity-50 scale-[0.98]' : ''}`;
@@ -723,7 +735,7 @@ export const StreamTile: React.FC<StreamTileProps> = ({
             {!isMainSlot && !webFullscreen && !isFullscreen && (
               <button
                 onClick={() => promoteToMain(streamer.id)}
-                title="设为主屏并独奏"
+                title={audioMode === 'mix' ? '设为主屏并开启声音' : '设为主屏并独奏'}
                 className="flex items-center gap-1 rounded-md bg-black/45 px-2 py-1 text-[11px] text-zinc-200 hover:bg-white/20 transition"
               >
                 <Maximize2 className="h-3 w-3" />
@@ -813,20 +825,28 @@ export const StreamTile: React.FC<StreamTileProps> = ({
               )}
             </div>
 
-            {/* 右侧：音量/独奏、文字清晰度、弹幕、聊天栏、比例、PiP、网页全屏、系统全屏 */}
+            {/* 右侧：音量/独奏(混音)、文字清晰度、弹幕、聊天栏、比例、PiP、网页全屏、系统全屏 */}
             <div className="flex shrink-0 items-center gap-1">
-              {/* 单路独立音量滑块 + 独奏状态 */}
+              {/* 单路独立音量滑块 + 独奏/混音开关 */}
               <div className="flex items-center gap-1 overflow-hidden rounded-full bg-white/[0.08] pl-1 pr-1.5 py-0.5 mr-0.5">
                 <button
                   onClick={handleToggleSolo}
-                  title={isSoloActive ? '独奏中（点击静音）' : '点击独奏此路声音'}
+                  title={
+                    audioMode === 'mix'
+                      ? isAudioActive
+                        ? '混音开启中（点击单独静音此路）'
+                        : '点击开启此路声音（支持多路同时播放）'
+                      : isAudioActive
+                        ? '独奏中（点击静音）'
+                        : '点击独奏此路声音'
+                  }
                   className={`rounded-full p-1 transition ${
-                    isSoloActive
+                    isAudioActive
                       ? 'bg-sky-500 text-white'
                       : 'text-zinc-200 hover:bg-white/15'
                   }`}
                 >
-                  {isSoloActive ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+                  {isAudioActive ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
                 </button>
                 {!isCompactView && !chatOpen && (
                   <input
@@ -851,10 +871,16 @@ export const StreamTile: React.FC<StreamTileProps> = ({
                   <button
                     onClick={handleToggleSolo}
                     className={`shrink-0 px-1 text-[10px] font-medium transition ${
-                      isSoloActive ? 'text-sky-300' : 'text-zinc-300 hover:text-white'
+                      isAudioActive ? 'text-sky-300' : 'text-zinc-300 hover:text-white'
                     }`}
                   >
-                    {isSoloActive ? '独奏中' : '切音'}
+                    {audioMode === 'mix'
+                      ? isAudioActive
+                        ? '已开音'
+                        : '开音'
+                      : isAudioActive
+                        ? '独奏中'
+                        : '切音'}
                   </button>
                 )}
               </div>
@@ -1129,8 +1155,8 @@ export const StreamTile: React.FC<StreamTileProps> = ({
           </div>
         )}
 
-        {/* 控制栏隐藏时的极简独奏常驻角标 */}
-        {isSoloActive && !shouldShowControls && (
+        {/* 控制栏隐藏时的极简声音常驻角标 */}
+        {isAudioActive && !shouldShowControls && (
           <div className="pointer-events-none absolute bottom-2 left-2 z-20 flex items-center gap-1 rounded-full bg-sky-500/80 px-2 py-0.5 text-[10px] font-semibold text-white shadow">
             <Volume2 className="h-3 w-3" /> 声音
           </div>

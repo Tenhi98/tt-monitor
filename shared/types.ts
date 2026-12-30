@@ -2,6 +2,8 @@ export type Platform = 'bilibili' | 'douyu' | 'huya' | 'youtube';
 
 export type LayoutMode = 'grid' | 'free';
 
+export type AudioMode = 'solo' | 'mix';
+
 export type GridPreset = 'auto' | '1' | '2' | '1+2' | '2x2' | '1+3' | '2x3' | '3x3';
 
 export type ProxyMode = 'system' | 'direct' | 'custom';
@@ -57,6 +59,25 @@ export interface ParsedTarget {
   roomId: string;
   canonicalUrl: string;
   isDirectVideo?: boolean; // YouTube 直接视频/直播链接
+}
+
+export interface StreamerSearchItem {
+  platform: Platform;
+  roomId: string;
+  name: string;
+  url: string;
+  avatar?: string;
+  title?: string;
+  areaName?: string;
+  isLive: boolean;
+  viewers?: number;
+  followersText?: string;
+}
+
+export interface StreamerSearchResponse {
+  query: string;
+  items: StreamerSearchItem[];
+  errors?: Partial<Record<Platform, string>>;
 }
 
 export interface QualityOption {
@@ -117,6 +138,8 @@ export interface ActiveSession {
   watchedIds: string[];
   freeRects: Record<string, FreeRect>;
   soloStreamerId: string | null;
+  audioMode?: AudioMode;
+  unmutedStreamerIds?: string[];
   globalMuted: boolean;
   volume: number;
 }
@@ -223,6 +246,8 @@ export const DEFAULT_ACTIVE_SESSION: ActiveSession = {
   watchedIds: [],
   freeRects: {},
   soloStreamerId: null,
+  audioMode: 'solo',
+  unmutedStreamerIds: [],
   globalMuted: false,
   volume: 0.8,
 };

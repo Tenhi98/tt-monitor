@@ -2,12 +2,13 @@ import { Router } from 'express';
 import type { Platform, RankUserItem, RoomRankInfo } from '../../shared/types';
 import type { ConfigStore } from '../store';
 import type { RealtimeHub } from '../danmaku/manager';
-import { buildPlatformHeaders, proxyFetch } from '../proxy';
+import { buildPlatformHeaders, isValidRoomId, proxyFetch } from '../proxy';
 import { fetchHuyaStatus } from '../extractors/huya';
 import { sendBilibiliDanmaku } from '../danmaku/bilibiliDanmaku';
 import { sendDouyuDanmaku } from '../danmaku/douyuDanmaku';
 
 const VALID_PLATFORMS = new Set<Platform>(['bilibili', 'douyu', 'huya', 'youtube']);
+const MAX_RANK_CACHE_ENTRIES = 120;
 
 const rankCache = new Map<string, { data: RoomRankInfo; expiresAt: number }>();
 
@@ -75,11 +76,11 @@ export function createInteractRouter(store: ConfigStore, hub: RealtimeHub): Rout
   // 获取直播间贡献榜 / 高能榜 / 贵宾席
   router.get('/rank/:platform/:roomId', async (req, res) => {
     const platform = req.params.platform as Platform;
-    const roomId = decodeURIComponent(req.params.roomId);
+    const roomId = decodeURIComponent(req.params.roomId || '').trim();
     const force = req.query.force === '1';
 
-    if (!VALID_PLATFORMS.has(platform)) {
-      res.status(400).json({ error: `不支持的平台: ${platform}` });
+    if (!VALID_PLATFORMS.has(platform) || !isValidRoomId(roomId)) {
+      res.status(400).json({ error: '无效的平台或房间参数' });
       return;
     }
 
@@ -126,6 +127,16 @@ export function createInteractRouter(store: ConfigStore, hub: RealtimeHub): Rout
           note: '虎牙贡献榜受加密风控限制，可点下方按钮打开官方互动小窗查看完整贵宾席',
         };
       }
+      if (rankCache.size >= MAX_RANK_CACHE_ENTRIES) {
+        const now = Date.now();
+        for (const [k, v] of rankCache.entries()) {
+          if (v.expiresAt <= now) rankCache.delete(k);
+        }
+        if (rankCache.size >= MAX_RANK_CACHE_ENTRIES) {
+          const oldest = rankCache.keys().next().value;
+          if (oldest) rankCache.delete(oldest);
+        }
+      }
       rankCache.set(cacheKey, { data: result, expiresAt: Date.now() + 15_000 });
       res.json(result);
     } catch (err: any) {
@@ -142,7 +153,7 @@ export function createInteractRouter(store: ConfigStore, hub: RealtimeHub): Rout
     const realRoomId = req.body?.realRoomId ? String(req.body.realRoomId).trim() : roomId;
     const message = String(req.body?.message || '').trim();
 
-    if (!VALID_PLATFORMS.has(platform) || !roomId) {
+    if (!VALID_PLATFORMS.has(platform) || !isValidRoomId(roomId) || !isValidRoomId(realRoomId)) {
       res.status(400).json({ ok: false, message: '参数无效' });
       return;
     }

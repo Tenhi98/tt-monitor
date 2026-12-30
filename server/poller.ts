@@ -8,6 +8,7 @@ export class LivePoller {
   private hub: RealtimeHub;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private stopped = false;
 
   constructor(store: ConfigStore, hub: RealtimeHub) {
     this.store = store;
@@ -15,10 +16,12 @@ export class LivePoller {
   }
 
   start(): void {
+    this.stopped = false;
     this.scheduleNext(1500);
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -26,11 +29,15 @@ export class LivePoller {
   }
 
   private scheduleNext(delayMs?: number): void {
+    if (this.stopped) return;
     if (this.timer) clearTimeout(this.timer);
     const intervalSec = Math.max(20, Math.min(300, this.store.getSettings().pollIntervalSec || 45));
     this.timer = setTimeout(async () => {
+      if (this.stopped) return;
       await this.pollAll();
-      this.scheduleNext();
+      if (!this.stopped) {
+        this.scheduleNext();
+      }
     }, delayMs ?? intervalSec * 1000);
   }
 

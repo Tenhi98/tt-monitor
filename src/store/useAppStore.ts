@@ -5,6 +5,7 @@ import {
   DEFAULT_SETTINGS,
   type AppConfig,
   type AppSettings,
+  type AudioMode,
   type DanmakuMessage,
   type FreeRect,
   type GridPreset,
@@ -17,6 +18,7 @@ import {
   type StreamerGroup,
 } from '../../shared/types';
 import { api, realtimeClient, triggerDesktopNotification } from '../api/client';
+import { computeAudioModeSwitch, computeAudioToggle } from '../utils/audioMode';
 
 export interface ToastItem {
   id: string;
@@ -38,6 +40,8 @@ interface AppState {
   watchedIds: string[];
   freeRects: Record<string, FreeRect>;
   soloStreamerId: string | null;
+  audioMode: AudioMode;
+  unmutedStreamerIds: string[];
   globalMuted: boolean;
   volume: number;
 
@@ -95,6 +99,7 @@ interface AppState {
   setLayoutMode: (mode: LayoutMode) => void;
   setGridPreset: (preset: GridPreset) => void;
   toggleSoloAudio: (id: string) => void;
+  setAudioMode: (mode: AudioMode) => void;
   setGlobalMuted: (muted: boolean) => void;
   setVolume: (volume: number) => void;
   updateFreeRect: (id: string, rect: Partial<FreeRect>, persist?: boolean) => void;
@@ -125,6 +130,8 @@ function scheduleSessionSave(get: () => AppState): void {
       watchedIds: st.watchedIds,
       freeRects: st.freeRects,
       soloStreamerId: st.soloStreamerId,
+      audioMode: st.audioMode,
+      unmutedStreamerIds: st.unmutedStreamerIds,
       globalMuted: st.globalMuted,
       volume: st.volume,
     }).catch(() => {});
@@ -154,6 +161,33 @@ function buildTiledRects(ids: string[], width: number, height: number): Record<s
   return rects;
 }
 
+export function appendUniqueDanmaku(
+  prev: DanmakuMessage[],
+  msg: DanmakuMessage,
+  windowMs = 2500
+): DanmakuMessage[] | null {
+  if (prev.some((item) => item.id === msg.id)) {
+    return null;
+  }
+  if (!msg.isSelf) {
+    const author = msg.author.trim();
+    const text = msg.text.trim();
+    const recentStart = Math.max(0, prev.length - 30);
+    for (let i = prev.length - 1; i >= recentStart; i--) {
+      const item = prev[i];
+      if (
+        !item.isSelf &&
+        item.author.trim() === author &&
+        item.text.trim() === text &&
+        Math.abs(msg.timestamp - item.timestamp) <= windowMs
+      ) {
+        return null;
+      }
+    }
+  }
+  return [...prev.slice(-99), msg];
+}
+
 let wsUnsub: (() => void) | null = null;
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -169,6 +203,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   watchedIds: DEFAULT_ACTIVE_SESSION.watchedIds,
   freeRects: DEFAULT_ACTIVE_SESSION.freeRects,
   soloStreamerId: DEFAULT_ACTIVE_SESSION.soloStreamerId,
+  audioMode: DEFAULT_ACTIVE_SESSION.audioMode || 'solo',
+  unmutedStreamerIds: DEFAULT_ACTIVE_SESSION.unmutedStreamerIds || [],
   globalMuted: DEFAULT_ACTIVE_SESSION.globalMuted,
   volume: DEFAULT_ACTIVE_SESSION.volume,
 
@@ -197,6 +233,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const cfg = await api.getConfig();
       const validIds = new Set(cfg.streamers.map((s) => s.id));
       const watchedIds = (cfg.activeSession.watchedIds || []).filter((id) => validIds.has(id));
+      const watchedSet = new Set(watchedIds);
+      const validUnmuted = (cfg.activeSession.unmutedStreamerIds || []).filter((id) => watchedSet.has(id));
+      const audioMode: AudioMode = cfg.activeSession.audioMode === 'mix' ? 'mix' : 'solo';
       set({
         groups: cfg.groups,
         streamers: cfg.streamers,
@@ -210,6 +249,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           cfg.activeSession.soloStreamerId && watchedIds.includes(cfg.activeSession.soloStreamerId)
             ? cfg.activeSession.soloStreamerId
             : watchedIds[0] || null,
+        audioMode,
+        unmutedStreamerIds: validUnmuted,
         globalMuted: cfg.activeSession.globalMuted,
         volume: cfg.activeSession.volume ?? 0.8,
         initialized: true,
@@ -236,10 +277,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           const msg = event.message;
           set((state) => {
             const prev = state.danmakuQueues[msg.roomKey] || [];
-            if (prev.some((item) => item.id === msg.id)) {
+            const next = appendUniqueDanmaku(prev, msg);
+            if (!next) {
               return state;
             }
-            const next = [...prev.slice(-99), msg];
             return {
               danmakuQueues: {
                 ...state.danmakuQueues,
@@ -319,6 +360,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         freeRects: nextRects,
         webFullscreenId: id,
         soloStreamerId: id,
+        unmutedStreamerIds:
+          state.audioMode === 'mix' && !state.unmutedStreamerIds.includes(id)
+            ? [...state.unmutedStreamerIds, id]
+            : state.unmutedStreamerIds,
       };
     });
     scheduleSessionSave(get);
@@ -359,6 +404,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         watchedIds: nextWatched,
         freeRects: nextRects,
         soloStreamerId: state.soloStreamerId === id ? nextWatched[0] || null : state.soloStreamerId,
+        unmutedStreamerIds: state.unmutedStreamerIds.filter((uid) => uid !== id),
         webFullscreenId: state.webFullscreenId === id ? null : state.webFullscreenId,
       };
     });
@@ -441,6 +487,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         watchedIds: next,
         freeRects: nextRects,
         soloStreamerId: state.soloStreamerId || id,
+        unmutedStreamerIds:
+          state.audioMode === 'mix' && state.unmutedStreamerIds.length === 0
+            ? [id]
+            : state.unmutedStreamerIds,
       };
     });
     scheduleSessionSave(get);
@@ -452,6 +502,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         watchedIds: next,
         soloStreamerId: state.soloStreamerId === id ? next[0] || null : state.soloStreamerId,
+        unmutedStreamerIds: state.unmutedStreamerIds.filter((uid) => uid !== id),
         webFullscreenId: state.webFullscreenId === id ? null : state.webFullscreenId,
       };
     });
@@ -470,16 +521,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
     const capped = liveIds.slice(0, 9);
-    set((state) => ({
-      watchedIds: capped,
-      soloStreamerId: state.soloStreamerId && capped.includes(state.soloStreamerId) ? state.soloStreamerId : capped[0],
-    }));
+    set((state) => {
+      const cappedSet = new Set(capped);
+      const validUnmuted = state.unmutedStreamerIds.filter((id) => cappedSet.has(id));
+      return {
+        watchedIds: capped,
+        soloStreamerId: state.soloStreamerId && capped.includes(state.soloStreamerId) ? state.soloStreamerId : capped[0],
+        unmutedStreamerIds:
+          state.audioMode === 'mix' && !state.globalMuted && validUnmuted.length === 0
+            ? [capped[0]]
+            : validUnmuted,
+      };
+    });
     scheduleSessionSave(get);
     get().toast(`已同屏打开 ${capped.length} 个${label}直播间`, 'success');
   },
 
   clearStage: () => {
-    set({ watchedIds: [], soloStreamerId: null, webFullscreenId: null });
+    set({ watchedIds: [], soloStreamerId: null, unmutedStreamerIds: [], webFullscreenId: null });
     scheduleSessionSave(get);
   },
 
@@ -500,7 +559,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const next = state.watchedIds.filter((wid) => wid !== id);
       next.unshift(id);
-      return { watchedIds: next, soloStreamerId: id };
+      return {
+        watchedIds: next,
+        soloStreamerId: id,
+        unmutedStreamerIds:
+          state.audioMode === 'mix' && !state.unmutedStreamerIds.includes(id)
+            ? [...state.unmutedStreamerIds, id]
+            : state.unmutedStreamerIds,
+      };
     });
     scheduleSessionSave(get);
   },
@@ -529,13 +595,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   toggleSoloAudio: (id) => {
-    set((state) => {
-      if (state.soloStreamerId === id && !state.globalMuted) {
-        return { globalMuted: true };
-      }
-      return { soloStreamerId: id, globalMuted: false };
-    });
+    set((state) => computeAudioToggle(state, id));
     scheduleSessionSave(get);
+  },
+
+  setAudioMode: (mode) => {
+    if (get().audioMode === mode) return;
+    set((state) => computeAudioModeSwitch(state, mode));
+    scheduleSessionSave(get);
+    get().toast(
+      mode === 'mix'
+        ? '已开启多路混音：可同时收听多个直播间声音'
+        : '已切回独奏模式：同时仅播放一路声音',
+      'info'
+    );
   },
 
   setGlobalMuted: (muted) => {
@@ -608,12 +681,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyPreset: (preset) => {
     const validIds = new Set(get().streamers.map((s) => s.id));
     const watchedIds = preset.streamerIds.filter((id) => validIds.has(id));
-    set({
-      layoutMode: preset.mode,
-      gridPreset: preset.gridPreset,
-      watchedIds,
-      freeRects: preset.freeRects || {},
-      soloStreamerId: watchedIds[0] || null,
+    const watchedSet = new Set(watchedIds);
+    set((state) => {
+      const validUnmuted = state.unmutedStreamerIds.filter((id) => watchedSet.has(id));
+      return {
+        layoutMode: preset.mode,
+        gridPreset: preset.gridPreset,
+        watchedIds,
+        freeRects: preset.freeRects || {},
+        soloStreamerId: watchedIds[0] || null,
+        unmutedStreamerIds:
+          state.audioMode === 'mix' && validUnmuted.length === 0 && watchedIds[0]
+            ? [watchedIds[0]]
+            : validUnmuted,
+      };
     });
     scheduleSessionSave(get);
     get().toast(`已切换布局「${preset.name}」`, 'success');
@@ -663,6 +744,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyImportedConfig: (config) => {
     const validIds = new Set(config.streamers.map((s) => s.id));
     const watchedIds = (config.activeSession.watchedIds || []).filter((id) => validIds.has(id));
+    const watchedSet = new Set(watchedIds);
+    const validUnmuted = (config.activeSession.unmutedStreamerIds || []).filter((id) => watchedSet.has(id));
     set({
       groups: config.groups,
       streamers: config.streamers,
@@ -672,6 +755,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       gridPreset: config.activeSession.gridPreset,
       watchedIds,
       freeRects: config.activeSession.freeRects || {},
+      soloStreamerId:
+        config.activeSession.soloStreamerId && watchedSet.has(config.activeSession.soloStreamerId)
+          ? config.activeSession.soloStreamerId
+          : watchedIds[0] || null,
+      audioMode: config.activeSession.audioMode === 'mix' ? 'mix' : 'solo',
+      unmutedStreamerIds: validUnmuted,
     });
     get().toast('配置已导入并同步', 'success');
   },

@@ -11,6 +11,7 @@ import {
   estimateDanmakuWidth,
   shouldResetDanmakuOnResize,
 } from '../src/utils/danmakuLayout';
+import { appendUniqueDanmaku } from '../src/store/useAppStore';
 
 describe('Danmaku Deduplication & Right-Edge Layout Suite', () => {
   it('B站弹幕命令过滤与解析：放行 DANMU_MSG / DANMU_MSG:*，拦截 DANMU_MSG_MIRROR 等镜像命令', () => {
@@ -136,5 +137,44 @@ describe('Danmaku Deduplication & Right-Edge Layout Suite', () => {
     expect(shouldResetDanmakuOnResize({ width: 380, height: 220 }, { width: 395, height: 228 })).toBe(false);
     expect(shouldResetDanmakuOnResize({ width: 380, height: 220 }, { width: 1920, height: 1080 })).toBe(true);
     expect(shouldResetDanmakuOnResize({ width: 1920, height: 1080 }, { width: 380, height: 220 })).toBe(true);
+  });
+
+  it('appendUniqueDanmaku：拦截同 ID 与短窗内同人同文本重复，保留不同观众刷屏与超时复读', () => {
+    const base = {
+      roomKey: 'bilibili:12345',
+      platform: 'bilibili' as const,
+      color: '#ffffff',
+    };
+    const m1 = { ...base, id: 'id-1', author: '雪烛拉肚肚拉了一裤裤', text: '耶伊', timestamp: 10_000 };
+    const q1 = appendUniqueDanmaku([], m1)!;
+    expect(q1).toHaveLength(1);
+
+    // 1. 同 ID 拦截
+    expect(appendUniqueDanmaku(q1, { ...m1 })).toBeNull();
+
+    // 2. 僵尸连接下不同 ID 但同作者同文本在 2500ms 内拦截
+    expect(
+      appendUniqueDanmaku(q1, { ...base, id: 'id-2', author: '雪烛拉肚肚拉了一裤裤', text: '耶伊', timestamp: 11_200 })
+    ).toBeNull();
+
+    // 3. 不同作者同文本在 2500ms 内放行
+    const q2 = appendUniqueDanmaku(q1, {
+      ...base,
+      id: 'id-3',
+      author: '比比龙bbdragon',
+      text: '耶伊',
+      timestamp: 11_300,
+    })!;
+    expect(q2).toHaveLength(2);
+
+    // 4. 同一作者超过 2500ms 再次复读放行
+    const q3 = appendUniqueDanmaku(q2, {
+      ...base,
+      id: 'id-4',
+      author: '雪烛拉肚肚拉了一裤裤',
+      text: '耶伊',
+      timestamp: 13_000,
+    })!;
+    expect(q3).toHaveLength(3);
   });
 });

@@ -1,15 +1,40 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { fetchPlatformStatus, parseLiveUrl } from '../extractors';
+import { fetchPlatformStatus, parseLiveUrl, searchPlatformStreamers } from '../extractors';
 import type { ConfigStore } from '../store';
 import type { LivePoller } from '../poller';
-import type { Streamer } from '../../shared/types';
+import type { Platform, Streamer } from '../../shared/types';
 
 export function createStreamersRouter(store: ConfigStore, poller: LivePoller): Router {
   const router = Router();
 
   router.get('/', (_req, res) => {
     res.json({ streamers: store.getStreamers() });
+  });
+
+  // 跨平台关键词搜索主播/频道（放在 /:id 路由之前）
+  router.get('/search', async (req, res) => {
+    const q = String(req.query?.q || '').trim().slice(0, 60);
+    const platformRaw = String(req.query?.platform || 'all');
+    const platform: 'all' | Platform =
+      platformRaw === 'bilibili' ||
+      platformRaw === 'douyu' ||
+      platformRaw === 'huya' ||
+      platformRaw === 'youtube'
+        ? platformRaw
+        : 'all';
+
+    if (!q) {
+      res.json({ query: '', items: [] });
+      return;
+    }
+
+    try {
+      const result = await searchPlatformStreamers(q, platform, store.getSettings());
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || '搜索主播失败' });
+    }
   });
 
   // 粘贴链接即时解析并预览主播状态

@@ -26,6 +26,34 @@ app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 let mainWindow: BrowserWindow | null = null;
 let localServer: RunningServer | null = null;
 let adBlockEnabled = true;
+let isQuitting = false;
+const hardenedSessions = new WeakSet<Electron.Session>();
+
+function lockDownSessionPermissions(ses: Electron.Session, allowMainWindowFullscreen = false): void {
+  if (hardenedSessions.has(ses)) return;
+  hardenedSessions.add(ses);
+
+  // 默认拒绝一切摄像头、麦克风、地理位置、蓝牙、USB、通知等权限请求，仅对主窗口放行全屏请求
+  ses.setPermissionRequestHandler((webContents, permission, callback) => {
+    if (
+      allowMainWindowFullscreen &&
+      permission === 'fullscreen' &&
+      mainWindow &&
+      webContents === mainWindow.webContents
+    ) {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+  ses.setPermissionCheckHandler((webContents, permission) => {
+    return (
+      allowMainWindowFullscreen &&
+      permission === 'fullscreen' &&
+      Boolean(mainWindow && webContents === mainWindow.webContents)
+    );
+  });
+}
 
 // 常见油管/Google 广告与统计域名匹配（绝不拦截 googlevideo.com / iframe_api / embed）
 const AD_BLOCK_PATTERNS: RegExp[] = [
@@ -102,18 +130,7 @@ function createPlatformSecretCipher(): SecretCipher | undefined {
 
 function setupSessionInterceptors(): void {
   const ses = session.defaultSession;
-
-  // 默认拒绝一切摄像头、麦克风、地理位置、蓝牙、USB 等硬件权限请求，仅对主窗口放行全屏请求
-  ses.setPermissionRequestHandler((webContents, permission, callback) => {
-    if (permission === 'fullscreen' && mainWindow && webContents === mainWindow.webContents) {
-      callback(true);
-      return;
-    }
-    callback(false);
-  });
-  ses.setPermissionCheckHandler((webContents, permission) => {
-    return permission === 'fullscreen' && Boolean(mainWindow && webContents === mainWindow.webContents);
-  });
+  lockDownSessionPermissions(ses, true);
 
   ses.webRequest.onBeforeRequest(
     { urls: ['http://*/*', 'https://*/*'] },
@@ -355,6 +372,8 @@ function registerIpc(): void {
         ...(partition ? { partition } : {}),
       },
     });
+    lockDownSessionPermissions(loginWin.webContents.session, false);
+    loginWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     activeLoginWindows.set(platform, loginWin);
 
     return new Promise<{ ok: boolean; platform?: Platform; cancelled?: boolean; error?: string }>((resolve) => {
@@ -521,23 +540,54 @@ function registerIpc(): void {
           ...(partition ? { partition } : {}),
         },
       });
+      lockDownSessionPermissions(chatWin.webContents.session, false);
+      chatWin.webContents.setWindowOpenHandler(({ url }) => {
+        const ext = isSafeExternalHttpUrl(url);
+        if (ext) void shell.openExternal(ext);
+        return { action: 'deny' };
+      });
+      chatWin.webContents.on('will-navigate', (navEvent, navigationUrl) => {
+        try {
+          const navHost = new URL(navigationUrl).hostname.toLowerCase();
+          if (/(^|\.)(bilibili\.com|hdslb\.com|douyu\.com|huya\.com|msstatic\.com|youtube\.com|google\.com)$/i.test(navHost)) {
+            return;
+          }
+        } catch {
+          // 非法导航直接拦截
+        }
+        navEvent.preventDefault();
+        const ext = isSafeExternalHttpUrl(navigationUrl);
+        if (ext) void shell.openExternal(ext);
+      });
       await chatWin.loadURL(safeUrl);
       return { ok: true };
     }
   );
 }
 
-app.whenReady().then(async () => {
-  setupSessionInterceptors();
-  registerIpc();
-  await createWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void createWindow();
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
   });
-});
+
+  app.whenReady().then(async () => {
+    setupSessionInterceptors();
+    registerIpc();
+    await createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        void createWindow();
+      }
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
@@ -545,9 +595,14 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', async () => {
-  if (localServer) {
-    await localServer.close();
+app.on('before-quit', (event) => {
+  if (localServer && !isQuitting) {
+    event.preventDefault();
+    isQuitting = true;
+    const srv = localServer;
     localServer = null;
+    void srv.close().finally(() => {
+      app.quit();
+    });
   }
 });

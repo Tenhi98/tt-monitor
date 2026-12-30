@@ -17,7 +17,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "========================================="
-echo "  正在构建 老头监控器 macOS 安装包 (1.2.0)"
+echo "  正在构建 老头监控器 macOS 安装包 (1.3.0)"
 echo "========================================="
 
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then

@@ -80,8 +80,15 @@ export function createNodeProxyAgent(proxyUrl: string): http.Agent | https.Agent
 function sanitizeRoomIdForHeader(roomId?: string): string | undefined {
   if (!roomId) return undefined;
   const clean = roomId.trim();
-  if (!/^[A-Za-z0-9@_.-]{1,64}$/.test(clean)) return undefined;
+  if (!/^[A-Za-z0-9@_.-]{1,64}$/.test(clean) || clean.includes('..')) return undefined;
   return clean;
+}
+
+export function isValidRoomId(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('..')) return false;
+  return /^[A-Za-z0-9@_./-]{1,64}$/.test(trimmed);
 }
 
 export function buildPlatformHeaders(
@@ -367,20 +374,27 @@ export function isSafeRemoteHttpUrl(rawUrl: string): boolean {
   }
 }
 
+export interface ResolvedSafeTarget {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+}
+
 /**
- * 异步深度校验（含 DNS 解析检查，防止 DNS Rebinding 指向 127.0.0.1 或内网）
+ * 异步深度校验并返回锁定的安全公网 IP（消除二次 DNS 解析导致的 DNS Rebinding TOCTOU 窗口）
  */
-export async function assertSafeRemoteUrl(rawUrl: string): Promise<void> {
+export async function resolveSafeRemoteTarget(rawUrl: string): Promise<ResolvedSafeTarget> {
   if (!isSafeRemoteHttpUrl(rawUrl)) {
     throw new Error('Blocked unsafe URL');
   }
   const parsed = new URL(rawUrl);
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (net.isIP(host)) {
+  const ipVer = net.isIP(host);
+  if (ipVer === 4 || ipVer === 6) {
     if (isPrivateOrReservedIp(host)) {
       throw new Error('Blocked private IP');
     }
-    return;
+    return { url: parsed, address: host, family: ipVer };
   }
 
   const records = await dns.lookup(host, { all: true, verbatim: true });
@@ -392,6 +406,148 @@ export async function assertSafeRemoteUrl(rawUrl: string): Promise<void> {
       throw new Error(`Blocked DNS resolution to private IP (${rec.address})`);
     }
   }
+  const primary = records[0];
+  return {
+    url: parsed,
+    address: primary.address,
+    family: primary.family === 6 ? 6 : 4,
+  };
+}
+
+/**
+ * 异步深度校验（含 DNS 解析检查，防止 DNS Rebinding 指向 127.0.0.1 或内网）
+ */
+export async function assertSafeRemoteUrl(rawUrl: string): Promise<void> {
+  await resolveSafeRemoteTarget(rawUrl);
+}
+
+/**
+ * 面向图片反代的安全逐跳抓取器：
+ * 1. 每一跳重定向均强制执行 resolveSafeRemoteTarget 校验，阻断 302 跳转至 127.0.0.1 / 内网元数据
+ * 2. 直连模式下绑定已校验的 IP（固定 lookup + HTTPS SNI），彻底消除 DNS Rebinding 时间窗
+ * 3. 流式统计字节数，一旦超出 maxBytes 立即销毁底层 socket，防止无 Content-Length 的分块大包撑爆内存
+ */
+export async function safeImageFetch(
+  initialUrl: string,
+  options: {
+    headers?: Record<string, string>;
+    settings?: AppSettings;
+    useProxy?: boolean;
+    timeoutMs?: number;
+    maxBytes: number;
+  }
+): Promise<{ status: number; ok: boolean; contentType: string; buffer: Buffer }> {
+  const { headers = {}, settings, useProxy = false, timeoutMs = 8000, maxBytes } = options;
+  const proxyUrl = useProxy ? getEffectiveProxyUrl(settings) : null;
+  const agent = proxyUrl ? createNodeProxyAgent(proxyUrl) : undefined;
+
+  const fetchHop = async (
+    targetUrl: string,
+    redirectsLeft: number
+  ): Promise<{ status: number; ok: boolean; contentType: string; buffer: Buffer }> => {
+    const resolved = await resolveSafeRemoteTarget(targetUrl);
+    const parsed = resolved.url;
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      const reqOpts: https.RequestOptions = {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'GET',
+        headers,
+        timeout: timeoutMs,
+        ...(agent
+          ? { agent }
+          : {
+              lookup: (_hostname, _opts, cb) => {
+                cb(null, resolved.address, resolved.family);
+              },
+              ...(isHttps && !net.isIP(parsed.hostname.replace(/^\[|\]$/g, ''))
+                ? { servername: parsed.hostname }
+                : {}),
+            }),
+      };
+
+      const req = lib.request(reqOpts, (res) => {
+        const status = res.statusCode || 502;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            finishReject(new Error('Too many image redirects'));
+            return;
+          }
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(res.headers.location, targetUrl).toString();
+          } catch {
+            finishReject(new Error('Invalid redirect URL'));
+            return;
+          }
+          settled = true;
+          fetchHop(nextUrl, redirectsLeft - 1).then(resolve, reject);
+          return;
+        }
+
+        const contentLen = Number(res.headers['content-length'] || 0);
+        if (contentLen > maxBytes) {
+          res.resume();
+          req.destroy();
+          finishReject(new Error('Image too large'));
+          return;
+        }
+
+        const contentType = String(res.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const chunks: Buffer[] = [];
+        let received = 0;
+
+        res.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          received += buf.length;
+          if (received > maxBytes) {
+            req.destroy();
+            finishReject(new Error('Image too large'));
+            return;
+          }
+          chunks.push(buf);
+        });
+
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            contentType,
+            buffer: Buffer.concat(chunks),
+          });
+        });
+
+        res.on('error', (err) => finishReject(err));
+      });
+
+      req.on('timeout', () => {
+        req.destroy();
+        finishReject(new Error('Image request timeout'));
+      });
+      req.on('error', (err) => finishReject(err));
+      req.end();
+    });
+  };
+
+  return fetchHop(initialUrl, 4);
 }
 
 export function rewriteM3u8Playlist(content: string, baseUrl: string, platform: Platform, roomId?: string): string {

@@ -150,7 +150,7 @@ export function connectDouyuDanmaku(
 
     ws.on('open', () => {
       if (closedByUser) {
-        ws?.close();
+        ws?.terminate();
         return;
       }
       ws?.send(encodeDouyuPacket(`type@=loginreq/roomid@=${roomId}/`));
@@ -164,6 +164,7 @@ export function connectDouyuDanmaku(
     });
 
     ws.on('message', (data: WebSocket.RawData) => {
+      if (closedByUser) return;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       const messages = decodeDouyuPackets(buf);
       for (const raw of messages) {
@@ -199,15 +200,20 @@ export function connectDouyuDanmaku(
     close: () => {
       closedByUser = true;
       if (heartbeat) clearInterval(heartbeat);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(encodeDouyuPacket('type@=logout/'));
-        } catch {
-          // 忽略登出异常
+      if (ws) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(encodeDouyuPacket('type@=logout/'));
+          } catch {
+            // 忽略登出异常
+          }
         }
-        ws.close();
-      } else if (ws) {
+        ws.removeAllListeners('message');
+        ws.removeAllListeners('open');
+        ws.removeAllListeners('close');
+        ws.on('error', () => {});
         ws.terminate();
+        ws = null;
       }
     },
   };

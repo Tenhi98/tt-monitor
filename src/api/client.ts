@@ -9,6 +9,7 @@ import type {
   ServerWsEvent,
   Streamer,
   StreamerGroup,
+  StreamerSearchResponse,
   StreamInfo,
 } from '../../shared/types';
 
@@ -111,6 +112,11 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ url }),
       }
+    ),
+
+  searchStreamers: (q: string, platform: 'all' | Platform = 'all') =>
+    requestJson<StreamerSearchResponse>(
+      `/api/streamers/search?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(platform)}`
     ),
 
   addStreamer: (payload: {

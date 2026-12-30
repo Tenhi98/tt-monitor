@@ -6,16 +6,65 @@ import {
   AppConfig,
   AppSettings,
   ActiveSession,
+  DanmakuArea,
   DEFAULT_CONFIG,
   DEFAULT_GROUPS,
   DEFAULT_SETTINGS,
   DEFAULT_ACTIVE_SESSION,
+  FreeRect,
+  GridPreset,
   LayoutPreset,
+  Platform,
+  ProxyMode,
   Streamer,
   StreamerGroup,
 } from '../shared/types';
+import { isSafeRemoteHttpUrl, isValidRoomId } from './proxy';
 
 export const COOKIE_MASK = '********';
+
+const VALID_PLATFORMS = new Set<Platform>(['bilibili', 'douyu', 'huya', 'youtube']);
+const VALID_PROXY_MODES = new Set<ProxyMode>(['system', 'direct', 'custom']);
+const VALID_DANMAKU_AREAS = new Set<DanmakuArea>(['quarter', 'half', 'threeQuarters', 'full']);
+const VALID_QUALITIES = new Set<AppSettings['defaultQuality']>(['highest', 'balanced', 'low']);
+const VALID_GRID_PRESETS = new Set<GridPreset>(['auto', '1', '2', '1+2', '2x2', '1+3', '2x3', '3x3']);
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function sanitizeCookieHeader(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\x00-\x1f\x7f]+/g, '').trim().slice(0, 16384);
+}
+
+/**
+ * 严格校验自定义代理地址：仅允许单一 http/https/socks4/socks5 主机与合法端口，
+ * 拦截空格、分号（防止注入 Electron PAC proxyRules 多指令）、凭据段及任意路径/查询串
+ */
+export function sanitizeProxyUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return '';
+  if (/[\s;,@'"\\]/.test(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) return '';
+  const m = trimmed.match(/^(https?|socks5h?|socks4a?):\/\/(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?\/?$/i);
+  if (!m) return '';
+  if (m[3]) {
+    const port = Number(m[3]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return '';
+    if (parsed.pathname && parsed.pathname !== '/') return '';
+  } catch {
+    return '';
+  }
+  return trimmed.replace(/\/$/, '');
+}
+
+function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
 
 export interface SecretCipher {
   encrypt: (plainText: string) => string;
@@ -94,31 +143,163 @@ function resolveDefaultDataDir(): string {
   return path.join(home, '.config', 'laotou-monitor');
 }
 
+function sanitizeFreeRects(raw: unknown): Record<string, FreeRect> {
+  const out: Record<string, FreeRect> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, any>)) {
+    if (!k || k.length > 80 || FORBIDDEN_PROTO_KEYS.has(k)) continue;
+    if (!v || typeof v !== 'object') continue;
+    out[k] = {
+      x: clampNumber(v.x, -4000, 16000, 24),
+      y: clampNumber(v.y, -4000, 16000, 24),
+      width: clampNumber(v.width, 160, 8000, 540),
+      height: clampNumber(v.height, 120, 8000, 320),
+      zIndex: Math.round(clampNumber(v.zIndex, 1, 500, 1)),
+    };
+  }
+  return out;
+}
+
+function sanitizeCookieField(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('enc:')) return trimmed;
+  return sanitizeCookieHeader(trimmed);
+}
+
 function mergeConfig(raw: Partial<AppConfig> | null | undefined): AppConfig {
   const input = raw && typeof raw === 'object' ? raw : {};
+  const rawSettings: Partial<AppSettings> =
+    input.settings && typeof input.settings === 'object' ? input.settings : {};
+
+  const proxyMode: ProxyMode = VALID_PROXY_MODES.has(rawSettings.proxyMode as ProxyMode)
+    ? (rawSettings.proxyMode as ProxyMode)
+    : DEFAULT_SETTINGS.proxyMode;
+  const proxyUrl = sanitizeProxyUrl(rawSettings.proxyUrl);
+
   const settings: AppSettings = {
-    ...DEFAULT_SETTINGS,
-    ...(input.settings || {}),
+    proxyMode,
+    proxyUrl,
+    pollIntervalSec: Math.round(
+      clampNumber(rawSettings.pollIntervalSec, 20, 300, DEFAULT_SETTINGS.pollIntervalSec)
+    ),
+    enableNotifications:
+      typeof rawSettings.enableNotifications === 'boolean'
+        ? rawSettings.enableNotifications
+        : DEFAULT_SETTINGS.enableNotifications,
+    adBlockEnabled:
+      typeof rawSettings.adBlockEnabled === 'boolean'
+        ? rawSettings.adBlockEnabled
+        : DEFAULT_SETTINGS.adBlockEnabled,
+    subScreenLowQuality:
+      typeof rawSettings.subScreenLowQuality === 'boolean'
+        ? rawSettings.subScreenLowQuality
+        : DEFAULT_SETTINGS.subScreenLowQuality,
+    danmakuEnabled:
+      typeof rawSettings.danmakuEnabled === 'boolean'
+        ? rawSettings.danmakuEnabled
+        : DEFAULT_SETTINGS.danmakuEnabled,
+    danmakuOpacity: Number(
+      clampNumber(rawSettings.danmakuOpacity, 0.2, 1, DEFAULT_SETTINGS.danmakuOpacity).toFixed(2)
+    ),
+    danmakuFontSize: Math.round(
+      clampNumber(rawSettings.danmakuFontSize, 12, 28, DEFAULT_SETTINGS.danmakuFontSize)
+    ),
+    danmakuArea: VALID_DANMAKU_AREAS.has(rawSettings.danmakuArea as DanmakuArea)
+      ? (rawSettings.danmakuArea as DanmakuArea)
+      : DEFAULT_SETTINGS.danmakuArea,
+    danmakuPureMode:
+      typeof rawSettings.danmakuPureMode === 'boolean'
+        ? rawSettings.danmakuPureMode
+        : DEFAULT_SETTINGS.danmakuPureMode,
+    defaultQuality: VALID_QUALITIES.has(rawSettings.defaultQuality as AppSettings['defaultQuality'])
+      ? (rawSettings.defaultQuality as AppSettings['defaultQuality'])
+      : DEFAULT_SETTINGS.defaultQuality,
     cookies: {
-      ...DEFAULT_SETTINGS.cookies,
-      ...(input.settings?.cookies || {}),
+      bilibili: sanitizeCookieField(rawSettings.cookies?.bilibili),
+      douyu: sanitizeCookieField(rawSettings.cookies?.douyu),
+      huya: sanitizeCookieField(rawSettings.cookies?.huya),
     },
   };
+
+  const rawSession: Partial<ActiveSession> =
+    input.activeSession && typeof input.activeSession === 'object' ? input.activeSession : {};
+
   const activeSession: ActiveSession = {
-    ...DEFAULT_ACTIVE_SESSION,
-    ...(input.activeSession || {}),
-    watchedIds: Array.isArray(input.activeSession?.watchedIds)
-      ? input.activeSession!.watchedIds.filter((id): id is string => typeof id === 'string')
+    mode: rawSession.mode === 'free' ? 'free' : 'grid',
+    gridPreset: VALID_GRID_PRESETS.has(rawSession.gridPreset as GridPreset)
+      ? (rawSession.gridPreset as GridPreset)
+      : DEFAULT_ACTIVE_SESSION.gridPreset,
+    watchedIds: Array.isArray(rawSession.watchedIds)
+      ? rawSession.watchedIds
+          .filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 80)
+          .slice(0, 24)
       : [],
-    freeRects: input.activeSession?.freeRects && typeof input.activeSession.freeRects === 'object'
-      ? input.activeSession.freeRects
-      : {},
+    freeRects: sanitizeFreeRects(rawSession.freeRects),
+    soloStreamerId:
+      typeof rawSession.soloStreamerId === 'string' && rawSession.soloStreamerId.length <= 80
+        ? rawSession.soloStreamerId
+        : null,
+    audioMode: rawSession.audioMode === 'mix' ? 'mix' : 'solo',
+    unmutedStreamerIds: Array.isArray(rawSession.unmutedStreamerIds)
+      ? rawSession.unmutedStreamerIds
+          .filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 80)
+          .slice(0, 24)
+      : [],
+    globalMuted: Boolean(rawSession.globalMuted),
+    volume: Number(clampNumber(rawSession.volume, 0, 1, DEFAULT_ACTIVE_SESSION.volume).toFixed(2)),
   };
-  const groups: StreamerGroup[] = Array.isArray(input.groups) && input.groups.length > 0
-    ? input.groups
-    : structuredClone(DEFAULT_GROUPS);
-  const streamers: Streamer[] = Array.isArray(input.streamers) ? input.streamers : [];
-  const layoutPresets: LayoutPreset[] = Array.isArray(input.layoutPresets) ? input.layoutPresets : [];
+
+  const groups: StreamerGroup[] =
+    Array.isArray(input.groups) && input.groups.length > 0
+      ? input.groups
+          .filter(
+            (g): g is StreamerGroup =>
+              Boolean(g && typeof g.id === 'string' && typeof g.name === 'string' && g.name.trim())
+          )
+          .slice(0, 50)
+          .map((g, idx) => ({
+            id: g.id.slice(0, 80),
+            name: g.name.trim().slice(0, 40),
+            order: Number.isFinite(Number(g.order)) ? Number(g.order) : idx,
+          }))
+      : structuredClone(DEFAULT_GROUPS);
+  if (!groups.some((g) => g.id === 'default')) {
+    groups.unshift({ id: 'default', name: '常用老头', order: 0 });
+  }
+
+  const streamers: Streamer[] = Array.isArray(input.streamers)
+    ? input.streamers
+        .filter(
+          (s): s is Streamer =>
+            Boolean(
+              s &&
+                typeof s.id === 'string' &&
+                VALID_PLATFORMS.has(s.platform) &&
+                isValidRoomId(s.roomId) &&
+                typeof s.url === 'string' &&
+                isSafeRemoteHttpUrl(s.url)
+            )
+        )
+        .slice(0, 500)
+    : [];
+
+  const layoutPresets: LayoutPreset[] = Array.isArray(input.layoutPresets)
+    ? input.layoutPresets
+        .filter((p): p is LayoutPreset => Boolean(p && typeof p.id === 'string' && typeof p.name === 'string'))
+        .slice(0, 50)
+        .map((p) => ({
+          id: p.id.slice(0, 80),
+          name: p.name.trim().slice(0, 50) || '未命名预设',
+          mode: p.mode === 'free' ? 'free' : 'grid',
+          gridPreset: VALID_GRID_PRESETS.has(p.gridPreset) ? p.gridPreset : 'auto',
+          streamerIds: Array.isArray(p.streamerIds)
+            ? p.streamerIds.filter((id): id is string => typeof id === 'string').slice(0, 24)
+            : [],
+          freeRects: sanitizeFreeRects(p.freeRects),
+          createdAt: Number.isFinite(Number(p.createdAt)) ? Number(p.createdAt) : Date.now(),
+        }))
+    : [];
 
   return {
     version: 1,
@@ -168,9 +349,10 @@ export class ConfigStore {
       const val = next.settings.cookies[k] || '';
       if (!val) continue;
       if (val.startsWith('enc:')) {
-        next.settings.cookies[k] = this.cipher.decrypt(val);
+        next.settings.cookies[k] = sanitizeCookieHeader(this.cipher.decrypt(val));
       } else {
         // 旧版明文 Cookie 首次加载时自动升级为密文落盘
+        next.settings.cookies[k] = sanitizeCookieHeader(val);
         hadPlaintextCookie = true;
       }
     }
@@ -347,9 +529,14 @@ export class ConfigStore {
       }
     }
     if (incoming.settings) {
+      // merge 导入模式下保留本机原有代理配置与未覆盖 Cookie，防止导入他人分享的名单 JSON 时劫持本机流量代理
+      const localProxyMode = draft.settings.proxyMode;
+      const localProxyUrl = draft.settings.proxyUrl;
       draft.settings = {
         ...draft.settings,
         ...incoming.settings,
+        proxyMode: localProxyMode,
+        proxyUrl: localProxyUrl,
         cookies: sanitizeIncomingCookies(incoming.settings.cookies),
       };
     }

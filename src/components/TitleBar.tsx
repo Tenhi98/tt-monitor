@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import {
+  AudioLines,
   Bookmark,
   Grid,
+  Headphones,
   Maximize,
   MessageSquare,
   Minus,
@@ -35,6 +37,8 @@ export const TitleBar: React.FC = () => {
   const gridPreset = useAppStore((s) => s.gridPreset);
   const globalMuted = useAppStore((s) => s.globalMuted);
   const volume = useAppStore((s) => s.volume);
+  const audioMode = useAppStore((s) => s.audioMode);
+  const unmutedStreamerIds = useAppStore((s) => s.unmutedStreamerIds);
   const settings = useAppStore((s) => s.settings);
   const layoutPresets = useAppStore((s) => s.layoutPresets);
   const watchedIds = useAppStore((s) => s.watchedIds);
@@ -42,6 +46,7 @@ export const TitleBar: React.FC = () => {
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const setLayoutMode = useAppStore((s) => s.setLayoutMode);
   const setGridPreset = useAppStore((s) => s.setGridPreset);
+  const setAudioMode = useAppStore((s) => s.setAudioMode);
   const setGlobalMuted = useAppStore((s) => s.setGlobalMuted);
   const setVolume = useAppStore((s) => s.setVolume);
   const updateSettings = useAppStore((s) => s.updateSettings);
@@ -57,6 +62,7 @@ export const TitleBar: React.FC = () => {
 
   const isMacElectron = window.electronAPI?.isElectron && window.electronAPI.platform === 'darwin';
   const isWinElectron = window.electronAPI?.isElectron && window.electronAPI.platform !== 'darwin';
+  const activeMixCount = unmutedStreamerIds.filter((id) => watchedIds.includes(id)).length;
 
   const handleSavePreset = async () => {
     const trimmed = presetName.trim();
@@ -219,8 +225,40 @@ export const TitleBar: React.FC = () => {
         </div>
       </div>
 
-      {/* 右侧：音量、弹幕、影院、设置 */}
+      {/* 右侧：音频模式切换、音量、弹幕、影院、设置 */}
       <div className="no-drag flex items-center gap-1.5">
+        <div className="flex items-center rounded-md border border-white/[0.08] bg-[#0B0D11] p-0.5 mr-0.5">
+          <button
+            onClick={() => setAudioMode('solo')}
+            title="独奏模式：同时仅播放一路声音，切换时自动静音其他直播间"
+            className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition ${
+              audioMode === 'solo'
+                ? 'bg-sky-500/25 text-sky-300'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Headphones className="h-3 w-3" />
+            <span>独奏</span>
+          </button>
+          <button
+            onClick={() => setAudioMode('mix')}
+            title="多路混音（解禁独奏）：允许同时开启多个直播间的声音并独立调节音量"
+            className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition ${
+              audioMode === 'mix'
+                ? 'bg-emerald-500/25 text-emerald-300'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <AudioLines className="h-3 w-3" />
+            <span>多路混音</span>
+            {audioMode === 'mix' && !globalMuted && activeMixCount > 0 && (
+              <span className="rounded-full bg-emerald-500/30 px-1.5 py-[1px] text-[9px] font-bold leading-none text-emerald-200 tabular-nums">
+                {activeMixCount}
+              </span>
+            )}
+          </button>
+        </div>
+
         <div className="hidden lg:flex items-center gap-1.5 mr-1">
           <button
             onClick={() => setGlobalMuted(!globalMuted)}

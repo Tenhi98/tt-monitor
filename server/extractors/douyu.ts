@@ -21,6 +21,10 @@ async function resolveDouyuRealRoomId(roomId: string, settings?: AppSettings): P
   const html = await resp.text();
   const match = html.match(/"rid"\s*:\s*(\d+)/) || html.match(/"room_id"\s*:\s*(\d+)/);
   if (match && match[1] && match[1] !== roomId) {
+    if (vanityRidCache.size >= 200) {
+      const oldest = vanityRidCache.keys().next().value;
+      if (oldest) vanityRidCache.delete(oldest);
+    }
     vanityRidCache.set(roomId, match[1]);
     return match[1];
   }

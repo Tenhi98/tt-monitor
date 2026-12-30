@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
-import { COOKIE_MASK, type ConfigStore } from '../store';
+import { COOKIE_MASK, sanitizeCookieHeader, sanitizeProxyUrl, type ConfigStore } from '../store';
 import { proxyFetch } from '../proxy';
 import type { AppSettings, LayoutPreset, StreamerGroup } from '../../shared/types';
 
@@ -14,6 +14,15 @@ export function createConfigRouter(store: ConfigStore): Router {
 
   router.put('/settings', (req, res) => {
     const incoming = (req.body || {}) as Partial<AppSettings>;
+    if (incoming.proxyUrl !== undefined) {
+      const rawProxy = String(incoming.proxyUrl || '').trim();
+      if (rawProxy && !sanitizeProxyUrl(rawProxy)) {
+        res.status(400).json({
+          error: '代理地址格式不合法（仅支持单一 http/https/socks5 主机与端口，不可包含空格、分号或路径）',
+        });
+        return;
+      }
+    }
     store.update((draft) => {
       const nextCookies = { ...draft.settings.cookies };
       if (incoming.cookies && typeof incoming.cookies === 'object') {
@@ -23,7 +32,7 @@ export function createConfigRouter(store: ConfigStore): Router {
             // 前端未改动掩码时保留原有真实 Cookie
             continue;
           }
-          nextCookies[k] = String(val).trim();
+          nextCookies[k] = sanitizeCookieHeader(val);
         }
       }
       draft.settings = {
@@ -139,11 +148,13 @@ export function createConfigRouter(store: ConfigStore): Router {
 
   router.post('/test-proxy', async (req, res) => {
     const proxyMode = req.body?.proxyMode || store.getSettings().proxyMode;
-    const proxyUrl = req.body?.proxyUrl ?? store.getSettings().proxyUrl;
-    if (proxyMode === 'custom' && proxyUrl && !/^(https?|socks5h?|socks4a?):\/\/[^\s]+$/i.test(String(proxyUrl).trim())) {
-      res.json({ ok: false, latencyMs: 0, error: '代理地址格式不合法（仅支持 http/https/socks5）' });
+    const rawProxyUrl = req.body?.proxyUrl ?? store.getSettings().proxyUrl;
+    const cleanProxyUrl = sanitizeProxyUrl(rawProxyUrl);
+    if (proxyMode === 'custom' && String(rawProxyUrl || '').trim() && !cleanProxyUrl) {
+      res.json({ ok: false, latencyMs: 0, error: '代理地址格式不合法（仅支持单一 http/https/socks5 主机与端口）' });
       return;
     }
+    const proxyUrl = cleanProxyUrl;
     const start = Date.now();
     try {
       const resp = await proxyFetch('https://www.youtube.com/generate_204', {
