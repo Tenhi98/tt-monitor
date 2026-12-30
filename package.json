@@ -1,0 +1,53 @@
+{
+  "name": "laotou-monitor",
+  "productName": "老头监控器",
+  "version": "1.2.0",
+  "description": "跨平台无广告多画面直播监控客户端（支持油管/斗鱼/虎牙/B站）",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "dev:web": "concurrently -k \"tsx watch server/index.ts\" \"vite\"",
+    "dev:electron": "npm run build:node && concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
+    "build:web": "vite build",
+    "build:node": "tsc -p tsconfig.node.json",
+    "build": "npm run build:web && npm run build:node",
+    "start:web": "node dist-electron/server/index.js",
+    "start:electron": "electron .",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "test": "vitest run",
+    "pack:mac": "npm run build && electron-builder --mac --dir",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:win": "npm run build && electron-builder --win"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "hls.js": "^1.5.20",
+    "https-proxy-agent": "^7.0.6",
+    "lucide-react": "^0.475.0",
+    "mpegts.js": "^1.7.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "socks-proxy-agent": "^8.0.5",
+    "undici": "^6.21.1",
+    "ws": "^8.18.0",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.5",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@types/ws": "^8.5.14",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "cross-env": "^7.0.3",
+    "electron": "^34.2.0",
+    "electron-builder": "^25.1.8",
+    "tailwindcss": "^4.0.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7",
+    "wait-on": "^8.0.2"
+  }
+}

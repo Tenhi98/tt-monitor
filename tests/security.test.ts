@@ -1,0 +1,286 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import WebSocket from 'ws';
+import { afterEach, describe, expect, it } from 'vitest';
+import { startLocalServer, type RunningServer } from '../server/index';
+import { COOKIE_MASK } from '../server/store';
+import {
+  buildPlatformHeaders,
+  buildStreamProxyPath,
+  isPrivateOrReservedIp,
+  isSafeRemoteHttpUrl,
+} from '../server/proxy';
+import { runDouyuSignJsIsolated } from '../server/extractors/douyu';
+import { decodeBilibiliPackets } from '../server/danmaku/bilibiliDanmaku';
+
+const activeServers: RunningServer[] = [];
+const tmpDirs: string[] = [];
+
+async function bootTestServer(): Promise<RunningServer> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'laotou-sec-test-'));
+  tmpDirs.push(dir);
+  const srv = await startLocalServer({ port: 0, dataDir: dir, enablePoller: false });
+  activeServers.push(srv);
+  return srv;
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop()!;
+    await srv.close();
+  }
+  while (tmpDirs.length > 0) {
+    const dir = tmpDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Security Hardening Suite', () => {
+  it('阻断未授权请求、跨站 Origin、Sec-Fetch-Site、DNS Rebinding 与未授权 WebSocket', async () => {
+    const srv = await bootTestServer();
+
+    // 1. 无 Token 请求业务 API 应返回 401，且无通配符 CORS 头
+    const unauth = await fetch(`${srv.url}/api/config`);
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get('access-control-allow-origin')).toBeNull();
+
+    // 2. 即使携带合法 Token，外部恶意网页 Origin 也必须被 403 拦截
+    const evilOrigin = await fetch(`${srv.url}/api/config`, {
+      headers: {
+        'X-Laotou-Token': srv.authToken,
+        Origin: 'https://evil.example.com',
+      },
+    });
+    expect(evilOrigin.status).toBe(403);
+
+    // 3. 浏览器跨站 Sec-Fetch-Site: cross-site 请求必须被 403 拦截
+    const crossSite = await fetch(`${srv.url}/api/auth/session`, {
+      headers: {
+        'Sec-Fetch-Site': 'cross-site',
+      },
+    });
+    expect(crossSite.status).toBe(403);
+
+    // 4. CORS 预检 OPTIONS 必须被拒绝
+    const preflight = await fetch(`${srv.url}/api/config/settings`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    expect(preflight.status).toBe(403);
+
+    // 5. 合法 Token 可正常读取
+    const okResp = await fetch(`${srv.url}/api/config`, {
+      headers: { 'X-Laotou-Token': srv.authToken },
+    });
+    expect(okResp.status).toBe(200);
+
+    // 6. 同源握手种下的 HttpOnly + SameSite=Strict Cookie 可正常鉴权，且响应体不回显 Token
+    const bootResp = await fetch(`${srv.url}/api/auth/session`);
+    expect(bootResp.status).toBe(200);
+    const bootBody = await bootResp.json();
+    expect(JSON.stringify(bootBody)).not.toContain(srv.authToken);
+    const setCookie = bootResp.headers.get('set-cookie') || '';
+    expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('SameSite=Strict');
+    const cookiePair = setCookie.split(';')[0];
+    const cookieAuthResp = await fetch(`${srv.url}/api/config`, {
+      headers: { Cookie: cookiePair },
+    });
+    expect(cookieAuthResp.status).toBe(200);
+
+    // 7. 未授权或外部 Origin 的 WebSocket 升级必须被拒绝
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);
+        ws.on('open', () => {
+          ws.close();
+          resolve();
+        });
+        ws.on('error', reject);
+      })
+    ).rejects.toThrow();
+
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws?token=${srv.authToken}`, {
+          headers: { Origin: 'https://evil.example.com' },
+        });
+        ws.on('open', () => {
+          ws.close();
+          resolve();
+        });
+        ws.on('error', reject);
+      })
+    ).rejects.toThrow();
+
+    // 合法同源 + Token 的 WebSocket 可正常连接
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws?token=${srv.authToken}`, {
+        headers: { Origin: srv.url },
+      });
+      ws.on('open', () => {
+        ws.close();
+        resolve();
+      });
+      ws.on('error', reject);
+    });
+  });
+
+  it('Cookie 落盘加密、文件权限 0600、API 掩码脱敏且导出默认剔除凭证', async () => {
+    const srv = await bootTestServer();
+    const secretCookie = 'SESSDATA=ultra_secret_sessdata_value_987654; buvid3=abc';
+
+    const saveResp = await fetch(`${srv.url}/api/config/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Laotou-Token': srv.authToken,
+      },
+      body: JSON.stringify({
+        cookies: { bilibili: secretCookie, douyu: '', huya: '' },
+      }),
+    });
+    expect(saveResp.status).toBe(200);
+    const saveJson = (await saveResp.json()) as any;
+    expect(saveJson.settings.cookies.bilibili).toBe(COOKIE_MASK);
+
+    // 检查磁盘文件既无明文，权限也为 0600
+    const filePath = srv.store.getFilePath();
+    const rawDisk = fs.readFileSync(filePath, 'utf-8');
+    expect(rawDisk).not.toContain('ultra_secret_sessdata_value_987654');
+    expect(rawDisk).toContain('enc:v1:');
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(filePath).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
+
+    // 服务端内部仍可正确解密供拉流接口使用
+    expect(srv.store.getSettings().cookies.bilibili).toBe(secretCookie);
+
+    // 前端提交未修改的掩码 ******** 时不应覆盖真实 Cookie
+    await fetch(`${srv.url}/api/config/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Laotou-Token': srv.authToken,
+      },
+      body: JSON.stringify({
+        pollIntervalSec: 60,
+        cookies: { bilibili: COOKIE_MASK, douyu: '', huya: '' },
+      }),
+    });
+    expect(srv.store.getSettings().cookies.bilibili).toBe(secretCookie);
+
+    // 导出配置默认彻底清空 cookies
+    const exportResp = await fetch(`${srv.url}/api/config/export`, {
+      headers: { 'X-Laotou-Token': srv.authToken },
+    });
+    const exportJson = (await exportResp.json()) as any;
+    expect(exportJson.settings.cookies.bilibili).toBe('');
+    expect(JSON.stringify(exportJson)).not.toContain('ultra_secret_sessdata_value_987654');
+  });
+
+  it('SSRF 全网段拦截、未签名流反代拒绝与 CDN Cookie 隔离', async () => {
+    expect(isPrivateOrReservedIp('127.0.0.2')).toBe(true);
+    expect(isPrivateOrReservedIp('169.254.169.254')).toBe(true);
+    expect(isPrivateOrReservedIp('100.64.1.1')).toBe(true);
+    expect(isPrivateOrReservedIp('0.0.0.0')).toBe(true);
+    expect(isPrivateOrReservedIp('::1')).toBe(true);
+    expect(isPrivateOrReservedIp('::ffff:127.0.0.1')).toBe(true);
+    expect(isPrivateOrReservedIp('fe80::1')).toBe(true);
+    expect(isPrivateOrReservedIp('fd12:3456::1')).toBe(true);
+    expect(isPrivateOrReservedIp('1.1.1.1')).toBe(false);
+
+    expect(isSafeRemoteHttpUrl('http://2130706433/secret')).toBe(false);
+    expect(isSafeRemoteHttpUrl('http://0x7f000001/')).toBe(false);
+    expect(isSafeRemoteHttpUrl('http://sub.localhost:8080/')).toBe(false);
+    expect(isSafeRemoteHttpUrl('http://user:pass@example.com/')).toBe(false);
+
+    // CDN 反代请求头显式关闭 includeCookie 时绝不带出账号 Cookie，且非法 roomId 被丢弃
+    const headers = buildPlatformHeaders(
+      'bilibili',
+      {
+        proxyMode: 'direct',
+        proxyUrl: '',
+        pollIntervalSec: 45,
+        enableNotifications: true,
+        adBlockEnabled: true,
+        subScreenLowQuality: true,
+        danmakuEnabled: true,
+        danmakuOpacity: 0.85,
+        danmakuFontSize: 15,
+        danmakuArea: 'half',
+        danmakuPureMode: true,
+        defaultQuality: 'highest',
+        cookies: { bilibili: 'SESSDATA=secret', douyu: '', huya: '' },
+      },
+      '12345/../../evil',
+      undefined,
+      { includeCookie: false }
+    );
+    expect(headers.Cookie).toBeUndefined();
+    expect(headers.Referer).toBe('https://live.bilibili.com/');
+
+    // 未经后端 HMAC 签名的任意 URL 在 /api/proxy/stream 必须返回 403
+    const srv = await bootTestServer();
+    const unsigned = await fetch(
+      `${srv.url}/api/proxy/stream?url=${encodeURIComponent('https://example.com/live.flv')}&platform=bilibili`,
+      { headers: { 'X-Laotou-Token': srv.authToken } }
+    );
+    expect(unsigned.status).toBe(403);
+
+    // 后端签名的路径格式应包含 sig
+    const signedPath = buildStreamProxyPath('https://cdn.bilivideo.com/live.flv', 'bilibili', '6');
+    expect(signedPath).toContain('sig=');
+  });
+
+  it('斗鱼签名权限隔离沙箱：正常计算 MD5 签名，且阻断逃逸读取文件或加载模块', async () => {
+    const benignJs = `
+      function ub98484234(rid, did, tt) {
+        var h = CryptoJS.MD5(rid + did + tt).toString();
+        return "v=2201&did=" + did + "&tt=" + tt + "&sign=" + h;
+      }
+    `;
+    const sign = await runDouyuSignJsIsolated(
+      benignJs,
+      '9999',
+      '10000000000000000000000000001501',
+      '1700000000'
+    );
+    expect(sign).toMatch(/^v=2201&did=10000000000000000000000000001501&tt=1700000000&sign=[0-9a-f]{32}$/);
+
+    // 模拟恶意上游脚本尝试通过原型链逃逸读取本机文件
+    const escapeAttemptJs = `
+      function ub98484234() {
+        var proc = this.constructor.constructor("return process")();
+        var fs = proc.mainModule ? proc.mainModule.require("fs") : proc.getBuiltinModule("node:fs");
+        var data = fs.readFileSync("${__filename}", "utf8");
+        return "v=1&did=1&tt=1&sign=" + data.slice(0, 32);
+      }
+    `;
+    await expect(
+      runDouyuSignJsIsolated(
+        escapeAttemptJs,
+        '9999',
+        '10000000000000000000000000001501',
+        '1700000000'
+      )
+    ).rejects.toThrow();
+  });
+
+  it('B站弹幕解压限制：拦截超过 1MB 的 Zlib 压缩炸弹', () => {
+    const hugeInner = Buffer.alloc(2 * 1024 * 1024, 0x41); // 2MB > 1MB 上限
+    const compressed = zlib.deflateSync(hugeInner);
+    const header = Buffer.alloc(16);
+    header.writeUInt32BE(16 + compressed.length, 0);
+    header.writeUInt16BE(16, 4);
+    header.writeUInt16BE(2, 6); // protoVer = 2 (zlib)
+    header.writeUInt32BE(5, 8);
+    header.writeUInt32BE(1, 12);
+
+    const packets = decodeBilibiliPackets(Buffer.concat([header, compressed]));
+    expect(packets).toEqual([]);
+  });
+});
