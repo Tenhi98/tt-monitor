@@ -8,6 +8,7 @@ import type { Platform } from '../../shared/types';
 import * as proxyModule from '../proxy';
 import {
   buildPlatformHeaders,
+  createPinnedLookup,
   getEffectiveProxyUrl,
   isSafeRemoteHttpUrl,
   rewriteM3u8Playlist,
@@ -108,9 +109,7 @@ function openStreamUpstream(params: {
       headers: params.headers,
       ...(resolved
         ? {
-            lookup: (_hostname, _opts, cb) => {
-              cb(null, resolved.address, resolved.family);
-            },
+            lookup: createPinnedLookup(resolved.addresses),
             ...(isHttps && !net.isIP(parsed.hostname.replace(/^\[|\]$/g, ''))
               ? { servername: parsed.hostname }
               : {}),

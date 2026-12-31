@@ -374,10 +374,55 @@ export function isSafeRemoteHttpUrl(rawUrl: string): boolean {
   }
 }
 
+export interface ResolvedIpRecord {
+  address: string;
+  family: 4 | 6;
+}
+
 export interface ResolvedSafeTarget {
   url: URL;
   address: string;
   family: 4 | 6;
+  addresses: ResolvedIpRecord[];
+}
+
+/**
+ * 构造兼容 Node 20/22+ autoSelectFamily ({ all: true }) 与传统单地址回调的固定 IP lookup 函数
+ */
+export function createPinnedLookup(
+  records: ResolvedIpRecord | ResolvedIpRecord[]
+): NonNullable<https.RequestOptions['lookup']> {
+  const list = Array.isArray(records) ? records : [records];
+  return ((
+    _hostname: string,
+    options: unknown,
+    callback?: (...args: any[]) => void
+  ) => {
+    const cb = typeof options === 'function' ? (options as (...args: any[]) => void) : callback;
+    if (typeof cb !== 'function') return;
+    const opts = typeof options === 'function' ? undefined : options;
+    const reqFamily =
+      typeof opts === 'number'
+        ? opts
+        : opts && typeof opts === 'object'
+          ? (opts as { family?: number }).family
+          : undefined;
+    const filtered =
+      reqFamily === 4 || reqFamily === 6 ? list.filter((r) => r.family === reqFamily) : list;
+    const candidates = filtered.length > 0 ? filtered : list;
+
+    if (opts && typeof opts === 'object' && (opts as { all?: boolean }).all) {
+      process.nextTick(() =>
+        cb(
+          null,
+          candidates.map((r) => ({ address: r.address, family: r.family }))
+        )
+      );
+    } else {
+      const primary = candidates[0];
+      process.nextTick(() => cb(null, primary.address, primary.family));
+    }
+  }) as NonNullable<https.RequestOptions['lookup']>;
 }
 
 /**
@@ -394,7 +439,12 @@ export async function resolveSafeRemoteTarget(rawUrl: string): Promise<ResolvedS
     if (isPrivateOrReservedIp(host)) {
       throw new Error('Blocked private IP');
     }
-    return { url: parsed, address: host, family: ipVer };
+    return {
+      url: parsed,
+      address: host,
+      family: ipVer,
+      addresses: [{ address: host, family: ipVer }],
+    };
   }
 
   const records = await dns.lookup(host, { all: true, verbatim: true });
@@ -406,11 +456,16 @@ export async function resolveSafeRemoteTarget(rawUrl: string): Promise<ResolvedS
       throw new Error(`Blocked DNS resolution to private IP (${rec.address})`);
     }
   }
-  const primary = records[0];
+  const addresses: ResolvedIpRecord[] = records.map((rec) => ({
+    address: rec.address,
+    family: rec.family === 6 ? 6 : 4,
+  }));
+  const primary = addresses[0];
   return {
     url: parsed,
     address: primary.address,
-    family: primary.family === 6 ? 6 : 4,
+    family: primary.family,
+    addresses,
   };
 }
 
@@ -469,9 +524,7 @@ export async function safeImageFetch(
         ...(agent
           ? { agent }
           : {
-              lookup: (_hostname, _opts, cb) => {
-                cb(null, resolved.address, resolved.family);
-              },
+              lookup: createPinnedLookup(resolved.addresses),
               ...(isHttps && !net.isIP(parsed.hostname.replace(/^\[|\]$/g, ''))
                 ? { servername: parsed.hostname }
                 : {}),

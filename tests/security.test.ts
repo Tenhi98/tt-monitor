@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -9,6 +10,7 @@ import { COOKIE_MASK, sanitizeCookieHeader, sanitizeProxyUrl } from '../server/s
 import {
   buildPlatformHeaders,
   buildStreamProxyPath,
+  createPinnedLookup,
   isPrivateOrReservedIp,
   isSafeRemoteHttpUrl,
   isValidRoomId,
@@ -402,5 +404,71 @@ describe('Security Hardening Suite', () => {
       { headers: { 'X-Laotou-Token': srv.authToken } }
     );
     expect(badImg.status).toBe(400);
+  });
+
+  it('createPinnedLookup 兼容 Node 22 autoSelectFamily ({ all: true }) 及单地址/2参调用并可完成真实 HTTP 连接', async () => {
+    const dualStackLookup = createPinnedLookup([
+      { address: '127.0.0.1', family: 4 },
+      { address: '::1', family: 6 },
+    ]);
+
+    // 1. autoSelectFamily 默认传入 { hints: 0, all: true } 时应返回数组而非字符串
+    const allRecords = await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+      dualStackLookup('cdn.example.invalid', { hints: 0, all: true } as any, (err: any, list: any) => {
+        if (err) reject(err);
+        else resolve(list);
+      });
+    });
+    expect(allRecords).toEqual([
+      { address: '127.0.0.1', family: 4 },
+      { address: '::1', family: 6 },
+    ]);
+
+    // 2. 单地址调用应按请求 family 返回 (null, address, family)
+    const v6Single = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+      dualStackLookup('cdn.example.invalid', { all: false, family: 6 } as any, (err: any, address: any, family: any) => {
+        if (err) reject(err);
+        else resolve({ address, family });
+      });
+    });
+    expect(v6Single).toEqual({ address: '::1', family: 6 });
+
+    // 3. 兼容 2 参 lookup(hostname, cb) 调用
+    const twoArg = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+      (dualStackLookup as any)('cdn.example.invalid', (err: any, address: any, family: any) => {
+        if (err) reject(err);
+        else resolve({ address, family });
+      });
+    });
+    expect(twoArg).toEqual({ address: '127.0.0.1', family: 4 });
+
+    // 4. 在保留 Node 默认 autoSelectFamily 启用的情况下验证真实 http.request 连通性
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('pinned-ok');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('Server bind failed');
+      const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          `http://cdn.example.invalid:${addr.port}/live.flv`,
+          { lookup: createPinnedLookup([{ address: '127.0.0.1', family: 4 }]) },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on('end', () => {
+              resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf-8') });
+            });
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(result).toEqual({ status: 200, body: 'pinned-ok' });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

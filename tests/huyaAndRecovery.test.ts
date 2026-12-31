@@ -419,4 +419,50 @@ describe('Huya AntiCode & Stream Recovery Suite', () => {
       expect(r.payload).toBe('FLV\x01chunk1-chunk2-chunk3');
     }
   });
+
+  it('真实 DNS 锁定 lookup 路径下 /api/proxy/stream 与 /ws/stream 在 Node 22 autoSelectFamily 模式均可正常拉流', async () => {
+    const mockUpstream = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'video/x-flv' });
+      res.end(Buffer.from('FLV\x01pinned-real-socket'));
+    });
+    await new Promise<void>((resolve) => mockUpstream.listen(0, '127.0.0.1', resolve));
+    activeMockServers.push(mockUpstream);
+    const mockAddr = mockUpstream.address();
+    if (!mockAddr || typeof mockAddr === 'string') throw new Error('Mock upstream bind failed');
+
+    const fakeCdnUrl = `http://cdn.example.invalid:${mockAddr.port}/live.flv`;
+    vi.spyOn(proxyModule, 'resolveSafeRemoteTarget').mockResolvedValue({
+      url: new URL(fakeCdnUrl),
+      address: '127.0.0.1',
+      family: 4,
+      addresses: [{ address: '127.0.0.1', family: 4 }],
+    });
+
+    const srv = await bootTestServer();
+    const proxyPath = proxyModule.buildStreamProxyPath(fakeCdnUrl, 'bilibili', '6');
+
+    const httpResp = await fetch(`${srv.url}${proxyPath}`, {
+      headers: { 'X-Laotou-Token': srv.authToken },
+    });
+    expect(httpResp.status).toBe(200);
+    expect(await httpResp.text()).toBe('FLV\x01pinned-real-socket');
+
+    const query = proxyPath.split('?')[1];
+    const wsResult = await new Promise<{ payload: string; code: number }>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${srv.port}/ws/stream?${query}&token=${srv.authToken}`,
+        { headers: { Origin: srv.url } }
+      );
+      const chunks: Buffer[] = [];
+      ws.on('message', (data) => {
+        chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+      });
+      ws.on('close', (code) => {
+        resolve({ payload: Buffer.concat(chunks).toString('utf-8'), code });
+      });
+      ws.on('error', reject);
+    });
+    expect(wsResult.code).toBe(1000);
+    expect(wsResult.payload).toBe('FLV\x01pinned-real-socket');
+  });
 });
