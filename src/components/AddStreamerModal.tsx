@@ -5,6 +5,7 @@ import {
   Loader2,
   Plus,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Users,
   X,
@@ -16,6 +17,7 @@ import {
   type Streamer,
   type StreamerSearchItem,
 } from '../../shared/types';
+import { buildGroupTree, flattenGroupsHierarchical } from '../../shared/groupTree';
 import { api, proxiedImageUrl } from '../api/client';
 import { useAppStore } from '../store/useAppStore';
 import { PlatformIcon } from './PlatformIcon';
@@ -46,6 +48,8 @@ export const AddStreamerModal: React.FC = () => {
   const setEditing = useAppStore((s) => s.setEditingStreamer);
   const addStreamer = useAppStore((s) => s.addStreamer);
   const updateStreamer = useAppStore((s) => s.updateStreamer);
+  const addGroup = useAppStore((s) => s.addGroup);
+  const setGroupManagerOpen = useAppStore((s) => s.setGroupManagerOpen);
   const toast = useAppStore((s) => s.toast);
 
   const isEditMode = Boolean(editing);
@@ -74,6 +78,13 @@ export const AddStreamerModal: React.FC = () => {
   const [searchErrors, setSearchErrors] = useState<Partial<Record<Platform, string>> | null>(null);
   const [selectedItem, setSelectedItem] = useState<StreamerSearchItem | null>(null);
   const [addingKey, setAddingKey] = useState<string | null>(null);
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupParentId, setNewGroupParentId] = useState('');
+  const [savingGroup, setSavingGroup] = useState(false);
+
+  const hierarchicalGroups = flattenGroupsHierarchical(groups);
+  const topLevelGroups = buildGroupTree(groups).map((n) => n.group);
 
   useEffect(() => {
     if (editing) {
@@ -86,6 +97,10 @@ export const AddStreamerModal: React.FC = () => {
       setPreview(null);
       setParseWarning(null);
       setActiveTab('link');
+      setCreatingGroup(false);
+      setNewGroupName('');
+      setNewGroupParentId('');
+      setSavingGroup(false);
     } else if (open) {
       requestIdRef.current += 1;
       setActiveTab('search');
@@ -105,8 +120,18 @@ export const AddStreamerModal: React.FC = () => {
       setSearchErrors(null);
       setSelectedItem(null);
       setAddingKey(null);
+      setCreatingGroup(false);
+      setNewGroupName('');
+      setNewGroupParentId('');
+      setSavingGroup(false);
     }
   }, [open, editing]);
+
+  useEffect(() => {
+    if (visible && groups.length > 0 && !groups.some((g) => g.id === groupId)) {
+      setGroupId(groups.some((g) => g.id === 'default') ? 'default' : groups[0].id);
+    }
+  }, [visible, groups, groupId]);
 
   if (!visible) return null;
 
@@ -198,6 +223,26 @@ export const AddStreamerModal: React.FC = () => {
       toast(err?.message || '添加失败', 'error');
     } finally {
       setAddingKey(null);
+    }
+  };
+
+  const handleInlineCreateGroup = async () => {
+    const trimmed = newGroupName.trim();
+    if (!trimmed || savingGroup) return;
+    setSavingGroup(true);
+    try {
+      const created = await addGroup(
+        trimmed,
+        newGroupParentId ? { parentId: newGroupParentId } : undefined
+      );
+      setGroupId(created.id);
+      setNewGroupName('');
+      setNewGroupParentId('');
+      setCreatingGroup(false);
+    } catch (err: any) {
+      toast(err?.message || '新建分组失败', 'error');
+    } finally {
+      setSavingGroup(false);
     }
   };
 
@@ -621,20 +666,98 @@ export const AddStreamerModal: React.FC = () => {
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-300">所属分组</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-zinc-300">所属分组</label>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setCreatingGroup((v) => !v)}
+                    className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                      creatingGroup
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'text-sky-400 hover:bg-white/10 hover:text-sky-300'
+                    }`}
+                  >
+                    <Plus className="h-2.5 w-2.5" /> 新建
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGroupManagerOpen(true)}
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 hover:bg-white/10 hover:text-zinc-200 transition"
+                  >
+                    <SlidersHorizontal className="h-2.5 w-2.5" /> 管理
+                  </button>
+                </div>
+              </div>
               <select
                 value={groupId}
                 onChange={(e) => setGroupId(e.target.value)}
                 className="w-full rounded-lg border border-white/10 bg-[#0B0D11] px-3 py-2 text-xs text-white focus:border-sky-500/70 focus:outline-none"
               >
-                {groups.map((g) => (
+                {hierarchicalGroups.map(({ group: g, depth }) => (
                   <option key={g.id} value={g.id}>
-                    {g.name}
+                    {depth === 1 ? `　└ ${g.name}` : g.name}
                   </option>
                 ))}
               </select>
             </div>
           </div>
+
+          {creatingGroup && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-500/25 bg-[#0B0D11] p-2">
+              <select
+                value={newGroupParentId}
+                onChange={(e) => setNewGroupParentId(e.target.value)}
+                className="max-w-[130px] rounded-md border border-white/10 bg-[#141821] px-2 py-1.5 text-[11px] text-zinc-200 focus:border-sky-500/70 focus:outline-none"
+              >
+                <option value="">一级分组</option>
+                {topLevelGroups.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    子分组：{p.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                autoFocus
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleInlineCreateGroup();
+                  }
+                  if (e.key === 'Escape') {
+                    setCreatingGroup(false);
+                    setNewGroupName('');
+                    setNewGroupParentId('');
+                  }
+                }}
+                maxLength={24}
+                placeholder="输入新分组名称，回车新建并选中…"
+                className="min-w-[140px] flex-1 rounded-md border border-white/10 bg-[#141821] px-2.5 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:border-sky-500/70 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={savingGroup || !newGroupName.trim()}
+                onClick={() => void handleInlineCreateGroup()}
+                className="flex shrink-0 items-center gap-1 rounded-md bg-sky-500 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-400 disabled:opacity-40"
+              >
+                {savingGroup ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                创建并选中
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingGroup(false);
+                  setNewGroupName('');
+                  setNewGroupParentId('');
+                }}
+                className="rounded-md px-2 py-1.5 text-[11px] text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+              >
+                取消
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center gap-6 pt-1 text-xs text-zinc-300">
             <label className="flex cursor-pointer items-center gap-2">

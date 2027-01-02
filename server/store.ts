@@ -258,14 +258,38 @@ function mergeConfig(raw: Partial<AppConfig> | null | undefined): AppConfig {
               Boolean(g && typeof g.id === 'string' && typeof g.name === 'string' && g.name.trim())
           )
           .slice(0, 50)
-          .map((g, idx) => ({
-            id: g.id.slice(0, 80),
-            name: g.name.trim().slice(0, 40),
-            order: Number.isFinite(Number(g.order)) ? Number(g.order) : idx,
-          }))
+          .map((g, idx) => {
+            const rawParent =
+              typeof g.parentId === 'string' ? g.parentId.trim().slice(0, 80) : '';
+            const rawColor =
+              typeof g.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(g.color.trim())
+                ? g.color.trim().toUpperCase()
+                : '';
+            const item: StreamerGroup = {
+              id: g.id.slice(0, 80),
+              name: g.name.trim().slice(0, 40),
+              order: Number.isFinite(Number(g.order)) ? Number(g.order) : idx,
+            };
+            if (rawParent && item.id !== 'default' && rawParent !== item.id) {
+              item.parentId = rawParent;
+            }
+            if (rawColor) {
+              item.color = rawColor;
+            }
+            return item;
+          })
       : structuredClone(DEFAULT_GROUPS);
   if (!groups.some((g) => g.id === 'default')) {
     groups.unshift({ id: 'default', name: '常用老头', order: 0 });
+  }
+  const groupById = new Map(groups.map((g) => [g.id, g]));
+  const rawChildIds = new Set(groups.filter((g) => Boolean(g.parentId)).map((g) => g.id));
+  for (const g of groups) {
+    if (!g.parentId) continue;
+    const parent = groupById.get(g.parentId);
+    if (g.id === 'default' || g.parentId === g.id || !parent || rawChildIds.has(parent.id)) {
+      delete g.parentId;
+    }
   }
 
   const streamers: Streamer[] = Array.isArray(input.streamers)

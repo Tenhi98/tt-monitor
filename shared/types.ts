@@ -27,7 +27,20 @@ export interface StreamerGroup {
   id: string;
   name: string;
   order: number;
+  parentId?: string;
+  color?: string;
 }
+
+export const GROUP_COLOR_PRESETS = [
+  '#38BDF8',
+  '#34D399',
+  '#FB7185',
+  '#FBBF24',
+  '#A78BFA',
+  '#FB923C',
+  '#2DD4BF',
+  '#94A3B8',
+] as const;
 
 export interface Streamer {
   id: string;

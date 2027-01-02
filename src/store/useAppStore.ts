@@ -18,6 +18,7 @@ import {
   type StreamerGroup,
 } from '../../shared/types';
 import { api, realtimeClient, triggerDesktopNotification } from '../api/client';
+import { formatGroupLabel, getGroupSubtreeIds } from '../../shared/groupTree';
 import { computeAudioModeSwitch, computeAudioToggle } from '../utils/audioMode';
 
 export interface ToastItem {
@@ -55,6 +56,8 @@ interface AppState {
   selectedGroupId: string; // 'all' 或具体 groupId
   searchQuery: string;
   addModalOpen: boolean;
+  groupManagerOpen: boolean;
+  groupManagerTargetId: string | null;
   settingsModalOpen: boolean;
   editingStreamer: Streamer | null;
   perTileDanmaku: Record<string, boolean>;
@@ -77,6 +80,7 @@ interface AppState {
   setSelectedGroupId: (id: string) => void;
   setSearchQuery: (q: string) => void;
   setAddModalOpen: (open: boolean) => void;
+  setGroupManagerOpen: (open: boolean, targetGroupId?: string | null) => void;
   setSettingsModalOpen: (open: boolean) => void;
   setEditingStreamer: (s: Streamer | null) => void;
 
@@ -86,13 +90,21 @@ interface AppState {
   deleteStreamer: (id: string) => Promise<void>;
   refreshOne: (id: string) => Promise<void>;
   refreshAll: () => Promise<void>;
-  addGroup: (name: string) => Promise<void>;
+  addGroup: (name: string, options?: { parentId?: string; color?: string }) => Promise<StreamerGroup>;
+  updateGroup: (
+    id: string,
+    payload: { name?: string; parentId?: string | null; color?: string | null }
+  ) => Promise<void>;
+  renameGroup: (id: string, name: string) => Promise<void>;
+  reorderGroups: (ids: string[]) => Promise<void>;
+  setGroupMembers: (groupId: string, streamerIds: string[]) => Promise<void>;
+  moveStreamerToGroup: (streamerId: string, groupId: string) => Promise<void>;
   deleteGroup: (id: string) => Promise<void>;
 
   // 舞台操作
   watchStreamer: (id: string, targetSlotIndex?: number) => void;
   unwatchStreamer: (id: string) => void;
-  watchAllLive: (platformFilter?: 'all' | Platform) => void;
+  watchAllLive: (platformFilter?: 'all' | Platform, groupIdFilter?: string) => void;
   clearStage: () => void;
   swapWatched: (fromId: string, toId: string) => void;
   promoteToMain: (id: string) => void;
@@ -217,6 +229,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectedGroupId: 'all',
   searchQuery: '',
   addModalOpen: false,
+  groupManagerOpen: false,
+  groupManagerTargetId: null,
   settingsModalOpen: false,
   editingStreamer: null,
   perTileDanmaku: {},
@@ -372,6 +386,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSelectedGroupId: (id) => set({ selectedGroupId: id }),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setAddModalOpen: (open) => set({ addModalOpen: open }),
+  setGroupManagerOpen: (open, targetGroupId) =>
+    set({
+      groupManagerOpen: open,
+      groupManagerTargetId: open ? (targetGroupId ?? null) : null,
+    }),
   setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
   setEditingStreamer: (s) => set({ editingStreamer: s }),
 
@@ -433,10 +452,52 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  addGroup: async (name) => {
-    const { groups } = await api.addGroup(name);
+  addGroup: async (name, options) => {
+    const { group, groups } = await api.addGroup(name, options);
     set({ groups });
-    get().toast(`已新建分组「${name}」`, 'success');
+    get().toast(`已新建分组「${formatGroupLabel(groups, group.id)}」`, 'success');
+    return group;
+  },
+
+  updateGroup: async (id, payload) => {
+    const { groups } = await api.updateGroup(id, payload);
+    set({ groups });
+    get().toast('已更新分组设置', 'success');
+  },
+
+  renameGroup: async (id, name) => {
+    const trimmed = name.trim();
+    const { groups } = await api.renameGroup(id, trimmed);
+    set({ groups });
+    get().toast(`已重命名分组为「${trimmed}」`, 'success');
+  },
+
+  reorderGroups: async (ids) => {
+    const { groups } = await api.reorderGroups(ids);
+    set({ groups });
+  },
+
+  setGroupMembers: async (groupId, streamerIds) => {
+    const { streamers } = await api.setGroupMembers(groupId, streamerIds);
+    set({ streamers });
+    const label = formatGroupLabel(get().groups, groupId);
+    get().toast(`已更新「${label}」分组的成员`, 'success');
+  },
+
+  moveStreamerToGroup: async (streamerId, groupId) => {
+    const state = get();
+    const targetStreamer = state.streamers.find((s) => s.id === streamerId);
+    if (!targetStreamer) return;
+    const validGroupIds = new Set(state.groups.map((g) => g.id));
+    const currentGroupId = validGroupIds.has(targetStreamer.groupId) ? targetStreamer.groupId : 'default';
+    if (currentGroupId === groupId) return;
+    const { streamer } = await api.updateStreamer(streamerId, { groupId });
+    set((st) => ({
+      streamers: st.streamers.map((s) => (s.id === streamerId ? streamer : s)),
+    }));
+    const displayName = targetStreamer.alias || targetStreamer.name || targetStreamer.roomId;
+    const label = formatGroupLabel(state.groups, groupId);
+    get().toast(`已将「${displayName}」移至「${label}」`, 'success');
   },
 
   deleteGroup: async (id) => {
@@ -446,7 +507,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       streamers,
       selectedGroupId: state.selectedGroupId === id ? 'all' : state.selectedGroupId,
     }));
-    get().toast('已删除分组', 'info');
+    get().toast('已删除分组，原分组主播已归入默认分组', 'info');
   },
 
   watchStreamer: (id, targetSlotIndex) => {
@@ -509,32 +570,54 @@ export const useAppStore = create<AppState>((set, get) => ({
     scheduleSessionSave(get);
   },
 
-  watchAllLive: (platformFilter) => {
-    const activePlatform = platformFilter ?? get().selectedPlatform;
-    const liveIds = get()
-      .streamers.filter((s) => s.isLive && (activePlatform === 'all' || s.platform === activePlatform))
+  watchAllLive: (platformFilter, groupIdFilter) => {
+    const state = get();
+    const activePlatform = platformFilter ?? state.selectedPlatform;
+    const validGroupIds = new Set(state.groups.map((g) => g.id));
+    const activeGroup = groupIdFilter && groupIdFilter !== 'all' ? groupIdFilter : undefined;
+    const targetGroupIds = activeGroup ? getGroupSubtreeIds(state.groups, activeGroup) : null;
+    const liveIds = state.streamers
+      .filter((s) => {
+        if (!s.isLive) return false;
+        if (activePlatform !== 'all' && s.platform !== activePlatform) return false;
+        if (targetGroupIds) {
+          const normalizedGroup = validGroupIds.has(s.groupId) ? s.groupId : 'default';
+          if (!targetGroupIds.has(normalizedGroup)) return false;
+        }
+        return true;
+      })
       .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
       .map((s) => s.id);
     const label = activePlatform === 'all' ? '' : PLATFORM_META[activePlatform].label;
+    const groupName = activeGroup ? formatGroupLabel(state.groups, activeGroup) : undefined;
     if (liveIds.length === 0) {
-      get().toast(activePlatform === 'all' ? '当前没有正在开播的主播' : `当前没有正在开播的${label}主播`, 'info');
+      const msg = groupName
+        ? `当前「${groupName}」没有正在开播的主播`
+        : activePlatform === 'all'
+          ? '当前没有正在开播的主播'
+          : `当前没有正在开播的${label}主播`;
+      get().toast(msg, 'info');
       return;
     }
     const capped = liveIds.slice(0, 9);
-    set((state) => {
+    set((st) => {
       const cappedSet = new Set(capped);
-      const validUnmuted = state.unmutedStreamerIds.filter((id) => cappedSet.has(id));
+      const validUnmuted = st.unmutedStreamerIds.filter((id) => cappedSet.has(id));
       return {
         watchedIds: capped,
-        soloStreamerId: state.soloStreamerId && capped.includes(state.soloStreamerId) ? state.soloStreamerId : capped[0],
+        soloStreamerId:
+          st.soloStreamerId && capped.includes(st.soloStreamerId) ? st.soloStreamerId : capped[0],
         unmutedStreamerIds:
-          state.audioMode === 'mix' && !state.globalMuted && validUnmuted.length === 0
+          st.audioMode === 'mix' && !st.globalMuted && validUnmuted.length === 0
             ? [capped[0]]
             : validUnmuted,
       };
     });
     scheduleSessionSave(get);
-    get().toast(`已同屏打开 ${capped.length} 个${label}直播间`, 'success');
+    const okMsg = groupName
+      ? `已同屏打开「${groupName}」中的 ${capped.length} 个${label}直播间`
+      : `已同屏打开 ${capped.length} 个${label}直播间`;
+    get().toast(okMsg, 'success');
   },
 
   clearStage: () => {

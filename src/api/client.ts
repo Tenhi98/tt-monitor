@@ -165,17 +165,47 @@ export const api = {
     );
   },
 
-  addGroup: (name: string) =>
+  addGroup: (name: string, options?: { parentId?: string; color?: string }) =>
     requestJson<{ group: StreamerGroup; groups: StreamerGroup[] }>('/api/config/groups', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, ...(options || {}) }),
     }),
 
+  updateGroup: (
+    id: string,
+    payload: { name?: string; parentId?: string | null; color?: string | null }
+  ) =>
+    requestJson<{ group?: StreamerGroup; groups: StreamerGroup[] }>(
+      `/api/config/groups/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
   renameGroup: (id: string, name: string) =>
-    requestJson<{ groups: StreamerGroup[] }>(`/api/config/groups/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ name }),
+    requestJson<{ group?: StreamerGroup; groups: StreamerGroup[] }>(
+      `/api/config/groups/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      }
+    ),
+
+  reorderGroups: (ids: string[]) =>
+    requestJson<{ groups: StreamerGroup[] }>('/api/config/groups/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ ids }),
     }),
+
+  setGroupMembers: (id: string, streamerIds: string[]) =>
+    requestJson<{ streamers: Streamer[] }>(
+      `/api/config/groups/${encodeURIComponent(id)}/members`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ streamerIds }),
+      }
+    ),
 
   deleteGroup: (id: string) =>
     requestJson<{ groups: StreamerGroup[]; streamers: Streamer[] }>(

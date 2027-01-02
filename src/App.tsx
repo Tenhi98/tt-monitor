@@ -6,6 +6,7 @@ import { Sidebar } from './components/Sidebar';
 import { StageGrid } from './components/StageGrid';
 import { StageFreeCanvas } from './components/StageFreeCanvas';
 import { AddStreamerModal } from './components/AddStreamerModal';
+import { GroupManagerModal } from './components/GroupManagerModal';
 import { SettingsModal } from './components/SettingsModal';
 
 export default function App() {
@@ -216,7 +217,7 @@ export default function App() {
       </div>
 
       {/* 全局 Toast 提示 */}
-      <div className="pointer-events-none fixed bottom-4 right-4 z-[90] flex flex-col items-end gap-2">
+      <div className="pointer-events-none fixed bottom-4 right-4 z-[100] flex flex-col items-end gap-2">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -234,6 +235,7 @@ export default function App() {
       </div>
 
       <AddStreamerModal />
+      <GroupManagerModal />
       <SettingsModal />
     </div>
   );
